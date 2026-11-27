@@ -27,14 +27,20 @@ func main() {
 	cfg.TriggerQueueSize = 1 << 20 // size for bursts: ≥ max alerts on one symbol + stall budget
 	e := engine.New(cfg)
 
-	// Consumer: the engine never closes C(), so pair it with your own stop signal.
+	// Consumer: park on Ready(), then drain until empty. The engine never
+	// closes Ready(), so pair it with your own stop signal.
 	stop := make(chan struct{})
 	go func() {
-		c := e.Triggers().C()
+		q := e.Triggers()
+		buf := make([]engine.Trigger, 256)
 		for {
 			select {
-			case tg := <-c:
-				fmt.Printf("fired %x at %d (ts %d)\n", tg.ID, tg.Price, tg.TS)
+			case <-q.Ready():
+				for n := q.PopBatch(buf); n > 0; n = q.PopBatch(buf) {
+					for _, tg := range buf[:n] {
+						fmt.Printf("fired %x at %d (ts %d)\n", tg.ID, tg.Price, tg.TS)
+					}
+				}
 			case <-stop:
 				return
 			}
@@ -115,20 +121,24 @@ e.Sync()                             // everything submitted so far is published
 ## Delivery
 
 `Trigger` is deliberately minimal — `{ID, Price, TS}`; look up your own
-metadata by ID. Three consumption styles:
+metadata by ID. Draining never blocks; `Ready()` is what a consumer parks on:
 
 ```go
 q := e.Triggers()
-tg := <-q.C()        // blocking receive
-n := q.PopBatch(dst) // batched drain: up to len(dst), 0 when empty, never blocks
+tg, ok := q.Pop()    // one trigger; ok is false when empty
+n := q.PopBatch(dst) // batched drain: up to len(dst), 0 when empty
+<-q.Ready()          // a token after pushes: drain until empty, then wait again
 ```
+
+One token stands for any number of pushes, so always drain until empty
+before waiting again.
 
 The queue is bounded and drop-and-count: an overflow is counted in
 `Dropped()` / `Stats().DroppedTriggers`, never backpressured into `Match`. A
 drop is a lost notification (the alert is already consumed), so size
 `TriggerQueueSize` for the peak: *max alerts on one symbol + consumer stall
-time × fire rate*. A bare receiving loop drains far faster than `Match` can
-produce — keep heavy work (persist, notify) in a downstream pool.
+time × fire rate*. Drain with `PopBatch` and keep heavy work (persist, notify)
+in a downstream pool.
 
 ## Dimensions (optional)
 

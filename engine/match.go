@@ -105,21 +105,31 @@ func (e *Engine) scanGTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceT
 	var lo entry // fired span: from lo through price hi, in tree order
 	var hi Price
 	fired := false
+	var out [triggerBatch]Trigger // this scan's fires, handed over a batch at a time
+	n := 0
 	for en := range snap.trees[ti].Descend(entryKeyMax(dims, price)) {
 		if en.price < floor || (e.dimWidth > 0 && en.dims != dims) {
 			break
 		}
-		switch e.fire(&en, price, ts) {
+		switch e.fire(&en, ts) {
 		case fireHit:
 			if !fired {
 				hi, fired = en.price, true
 			}
 			lo = en
+			out[n] = Trigger{ID: en.id, Price: price, TS: ts}
+			if n++; n == len(out) {
+				e.triggers.pushBatch(out[:])
+				n = 0
+			}
 		case fireLive:
 			next = en.price
 		}
 	}
 	raise(edge, int64(next))
+	if n > 0 {
+		e.triggers.pushBatch(out[:n])
+	}
 	if fired {
 		e.mutQ.enqueue(mutation{op: mutRemoveFired, sid: sid, e: lo, hi: hi})
 	}
@@ -142,21 +152,31 @@ func (e *Engine) scanLTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceT
 	var lo entry
 	var hi Price
 	fired := false
+	var out [triggerBatch]Trigger
+	n := 0
 	for en := range snap.trees[ti].Ascend(entryKey(dims, price)) {
 		if en.price > ceil || (e.dimWidth > 0 && en.dims != dims) {
 			break
 		}
-		switch e.fire(&en, price, ts) {
+		switch e.fire(&en, ts) {
 		case fireHit:
 			if !fired {
 				lo, fired = en, true
 			}
 			hi = en.price
+			out[n] = Trigger{ID: en.id, Price: price, TS: ts}
+			if n++; n == len(out) {
+				e.triggers.pushBatch(out[:])
+				n = 0
+			}
 		case fireLive:
 			next = en.price
 		}
 	}
 	lower(edge, int64(next))
+	if n > 0 {
+		e.triggers.pushBatch(out[:n])
+	}
 	if fired {
 		e.mutQ.enqueue(mutation{op: mutRemoveFired, sid: sid, e: lo, hi: hi})
 	}
@@ -172,10 +192,15 @@ const (
 	fireHit                    // this call won ACTIVE→TRIGGERED
 )
 
+// triggerBatch is how many fires a scan collects before handing them to the
+// trigger queue: one shared write per batch instead of per fire. Small enough
+// that the buffer costs a non-firing scan nothing measurable.
+const triggerBatch = 16
+
 // fire performs the exactly-once transition for one candidate entry: lazy
-// validity window, CAS ACTIVE→TRIGGERED, dispatch. The winner's scan queues
-// the tree removal.
-func (e *Engine) fire(en *entry, price Price, ts int64) fireResult {
+// validity window, CAS ACTIVE→TRIGGERED. The winner's scan dispatches the
+// trigger and queues the tree removal.
+func (e *Engine) fire(en *entry, ts int64) fireResult {
 	if ts < en.validFrom {
 		return fireLive
 	}
@@ -203,6 +228,5 @@ func (e *Engine) fire(en *entry, price Price, ts int64) fireResult {
 			break
 		}
 	}
-	e.triggers.TryPush(Trigger{ID: en.id, Price: price, TS: ts})
 	return fireHit
 }

@@ -197,33 +197,60 @@ func TestTriggerQueuePopBatch(t *testing.T) {
 	}
 }
 
+// TestTriggerQueueConcurrent runs batching producers against a draining
+// consumer on a ring small enough to lap and fill constantly: every trigger
+// is delivered once or counted dropped, and each producer's triggers arrive
+// in the order it pushed them.
 func TestTriggerQueueConcurrent(t *testing.T) {
-	q := NewTriggerQueue(1024)
-	const producers, each = 8, 10_000
+	// 100 is not a power of two, so capacity and ring size differ; at 64 they
+	// are equal and a push can land on the cell a pop is still copying out.
+	for _, capacity := range []int{100, 64} {
+		testTriggerQueueConcurrent(t, capacity)
+	}
+}
+
+func testTriggerQueueConcurrent(t *testing.T, capacity int) {
+	q := NewTriggerQueue(capacity)
+	const producers, each = 8, 20_000
 	var wg sync.WaitGroup
 	producersDone := make(chan struct{})
 	for p := 0; p < producers; p++ {
 		wg.Add(1)
 		go func(p int) {
 			defer wg.Done()
-			for i := 0; i < each; i++ {
-				// Unique value per push: duplicate delivery is detectable.
-				q.TryPush(Trigger{Price: Price(p*each + i)})
+			var batch [7]Trigger
+			for i := 0; i < each; {
+				n := min(1+i%len(batch), each-i)
+				for j := range n {
+					// Unique value per push: duplicate delivery is detectable.
+					batch[j] = Trigger{Price: Price(p*each + i + j)}
+				}
+				q.pushBatch(batch[:n])
+				i += n
 			}
 		}(p)
 	}
-	delivered := make(map[Price]bool)
+	delivered := 0
+	last := make([]Price, producers) // highest value seen per producer
+	for i := range last {
+		last[i] = -1
+	}
 	consumerDone := make(chan struct{})
 	go func() {
 		defer close(consumerDone)
+		buf := make([]Trigger, 16)
 		for {
-			tr, ok := q.Pop()
-			if ok {
-				if delivered[tr.Price] {
-					t.Errorf("trigger %v delivered twice", tr.Price)
+			n := q.PopBatch(buf)
+			for _, tr := range buf[:n] {
+				p, v := int(tr.Price)/each, tr.Price%each
+				if v <= last[p] {
+					t.Errorf("producer %d: trigger %d delivered after %d", p, v, last[p])
 					return
 				}
-				delivered[tr.Price] = true
+				last[p] = v
+				delivered++
+			}
+			if n > 0 {
 				continue
 			}
 			select {
@@ -239,31 +266,97 @@ func TestTriggerQueueConcurrent(t *testing.T) {
 	<-consumerDone
 	// Drop+count contract: every push was either delivered exactly once or
 	// counted in Dropped. With the consumer draining until empty after the
-	// producers finish, every successful TryPush is eventually popped.
+	// producers finish, every accepted trigger is eventually popped.
 	total := producers * each
-	if got := len(delivered) + int(q.Dropped()); got != total {
-		t.Fatalf("delivered %d + dropped %d = %d, want %d",
-			len(delivered), q.Dropped(), got, total)
+	if got := delivered + int(q.Dropped()); got != total || delivered == 0 || q.Dropped() == 0 {
+		t.Fatalf("delivered %d + dropped %d = %d, want %d with both nonzero",
+			delivered, q.Dropped(), got, total)
 	}
 }
 
-func TestTriggerQueueC(t *testing.T) {
+func TestTriggerQueueReady(t *testing.T) {
 	q := NewTriggerQueue(2)
+	select {
+	case <-q.Ready():
+		t.Fatal("Ready() signalled before any push")
+	default:
+	}
 	if !q.TryPush(Trigger{Price: 7}) {
 		t.Fatal("push rejected on non-full queue")
 	}
 	select {
-	case tr := <-q.C():
-		if tr.Price != 7 {
-			t.Fatalf("C() delivered %v, want 7", tr.Price)
-		}
+	case <-q.Ready():
 	case <-time.After(time.Second):
-		t.Fatal("blocking receive on C() starved with a queued trigger")
+		t.Fatal("Ready() starved with a queued trigger")
 	}
-	select {
-	case tr := <-q.C():
-		t.Fatalf("C() delivered %v from an empty queue", tr.Price)
-	default:
+	if tr, ok := q.Pop(); !ok || tr.Price != 7 {
+		t.Fatalf("Pop = %v, %v, want 7", tr.Price, ok)
+	}
+}
+
+// TestTriggerQueueWraps laps the ring starting from every offset: a cell
+// must become free for the push one lap on, and full and empty must be
+// detected wherever the ring happens to start.
+func TestTriggerQueueWraps(t *testing.T) {
+	q := NewTriggerQueue(4)
+	pushed, popped := Price(0), Price(0)
+	pop := func() {
+		t.Helper()
+		if tr, ok := q.Pop(); !ok || tr.Price != popped {
+			t.Fatalf("Pop = %v, %v, want %v", tr.Price, ok, popped)
+		}
+		popped++
+	}
+	for lap := 0; lap < 9; lap++ {
+		for i := 0; i < 5; i++ { // four fill the ring; popping one shifts the next lap's offset
+			if !q.TryPush(Trigger{Price: pushed}) {
+				t.Fatalf("lap %d: push %d rejected below capacity", lap, i)
+			}
+			pushed++
+			if i == 0 {
+				pop()
+			}
+		}
+		if q.TryPush(Trigger{}) || q.Len() != 4 {
+			t.Fatalf("lap %d: full queue accepted a push (len %d)", lap, q.Len())
+		}
+		for i := 0; i < 4; i++ {
+			pop()
+		}
+		if _, ok := q.Pop(); ok || q.Len() != 0 {
+			t.Fatalf("lap %d: Pop from an empty queue (len %d)", lap, q.Len())
+		}
+	}
+	if q.Dropped() != 9 {
+		t.Fatalf("dropped = %d, want 9", q.Dropped())
+	}
+}
+
+// TestTriggerQueueBatchPartialFit pins pushBatch's overflow contract across
+// the ring's wrap point: the leading triggers that fit are queued in order,
+// the rest are dropped and counted.
+func TestTriggerQueueBatchPartialFit(t *testing.T) {
+	q := NewTriggerQueue(5)
+	q.pushBatch([]Trigger{{Price: 0}, {Price: 1}, {Price: 2}})
+	dst := make([]Trigger, 8)
+	if n := q.PopBatch(dst[:2]); n != 2 {
+		t.Fatalf("PopBatch = %d, want 2", n)
+	}
+	// One queued at index 2; four free, two of them past the wrap.
+	if got := q.pushBatch([]Trigger{{Price: 3}, {Price: 4}, {Price: 5}, {Price: 6}, {Price: 7}, {Price: 8}}); got != 4 {
+		t.Fatalf("pushBatch accepted %d, want 4", got)
+	}
+	if q.Dropped() != 2 || q.Len() != 5 {
+		t.Fatalf("dropped %d len %d, want 2 and 5", q.Dropped(), q.Len())
+	}
+	n := q.PopBatch(dst)
+	for i, tr := range dst[:n] {
+		if tr.Price != Price(2+i) {
+			t.Fatalf("trigger %d = %v, want %d", i, tr.Price, 2+i)
+		}
+	}
+	if n != 5 || q.Len() != 0 {
+		t.Fatalf("PopBatch = %d (len %d), want 5 and 0", n, q.Len())
 	}
 }
 
@@ -1889,7 +1982,7 @@ func TestFireDoesNotAdoptRecycledSlotOccupant(t *testing.T) {
 	}
 	// The deferred-fire interleaving: exactly what a Match scan pinned on the
 	// pre-cancel snapshot does if preempted past the recycle grace.
-	if got := e.fire(&oldEnt, 100, 1<<40); got != fireDead {
+	if got := e.fire(&oldEnt, 1<<40); got != fireDead {
 		t.Fatalf("stale fire = %v, want fireDead", got)
 	}
 	// B's slot must be untouched by the stale fire.

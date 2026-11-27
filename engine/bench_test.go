@@ -399,21 +399,21 @@ func benchSweep(b *testing.B, alerts, fixedFires int, dimmed bool) {
 	finished := make(chan struct{})
 	var fired atomic.Int64
 	go func() {
-		c := e.Triggers().C()
+		q := e.Triggers()
+		buf := make([]Trigger, 1024)
+		drain := func() {
+			for n := q.PopBatch(buf); n > 0; n = q.PopBatch(buf) {
+				fired.Add(int64(n))
+			}
+		}
 		for {
 			select {
-			case <-c:
-				fired.Add(1)
+			case <-q.Ready():
+				drain()
 			case <-done:
-				for { // drain the tail non-blocking, then signal
-					select {
-					case <-c:
-						fired.Add(1)
-					default:
-						close(finished)
-						return
-					}
-				}
+				drain() // every push has returned: empty means finished
+				close(finished)
+				return
 			}
 		}
 	}()

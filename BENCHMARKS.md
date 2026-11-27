@@ -13,36 +13,36 @@ go test ./engine -run '^$' -bench='Upsert|Cancel|FireRemoval|SyncLatency|MutQ' -
 
 | Benchmark | g1 ns/op | g4 ns/op | g12 ns/op |
 |---|---:|---:|---:|
-| SweepHold100k | 68.58 | 20.92 | 18.95 |
-| SweepHold1M | 78.88 | 21.39 | 16.52 |
-| SweepHold5M | 89.63 | 22.99 | 15.07 |
-| SweepHold100kDims | 134.0 | 44.22 | 20.76 |
-| SweepHold1MDims | 193.8 | 40.92 | 23.68 |
-| SweepHold5MDims | 225.2 | 45.33 | 24.30 |
+| SweepHold100k | 74.12 | 21.69 | 11.17 |
+| SweepHold1M | 91.55 | 20.51 | 10.67 |
+| SweepHold5M | 96.29 | 24.08 | 9.782 |
+| SweepHold100kDims | 139.7 | 45.96 | 17.70 |
+| SweepHold1MDims | 162.7 | 44.04 | 27.59 |
+| SweepHold5MDims | 253.2 | 44.51 | 19.93 |
 
 ## Sweep (fires proportional to population, 50–70%)
 
 | Benchmark | g1 ns/op | g4 ns/op | g12 ns/op |
 |---|---:|---:|---:|
-| Sweep100k | 78.38 | 22.91 | 20.47 |
-| Sweep1M | 161.5 | 73.82 | 77.73 |
-| Sweep5M | 493.8 | 296.5 | 314.4 |
-| Sweep100kDims | 146.6 | 41.96 | 28.05 |
-| Sweep1MDims | 292.3 | 136.9 | 113.8 |
-| Sweep5MDims | 853.2 | 391.0 | 416.5 |
+| Sweep100k | 89.72 | 23.33 | 9.474 |
+| Sweep1M | 126.0 | 27.66 | 13.71 |
+| Sweep5M | 261.6 | 65.43 | 41.15 |
+| Sweep100kDims | 142.3 | 44.87 | 20.60 |
+| Sweep1MDims | 281.7 | 71.84 | 48.63 |
+| Sweep5MDims | 578.1 | 115.3 | 65.13 |
 
 ## Control plane
 
 | Benchmark | ns/op | B/op | allocs/op |
 |---|---:|---:|---:|
-| Upsert | 544.3 | 1401 | 1 |
-| UpsertReplace | 482.8 | 1339 | 1 |
-| UpsertParallel | 680.5 | 1602 | 1 |
-| Cancel | 336.2 | 494 | 0 |
-| FireRemoval | 33.29 | 0 | 0 |
-| SyncLatency | 9302 | 18245 | 10 |
+| Upsert | 524.0 | 1378 | 1 |
+| UpsertReplace | 475.5 | 1336 | 1 |
+| UpsertParallel | 626.7 | 1546 | 1 |
+| Cancel | 319.9 | 500 | 0 |
+| FireRemoval | 28.97 | 0 | 0 |
+| SyncLatency | 8632 | 18346 | 10 |
 
-UpsertParallel serializes on the single engine mutex, so 12 goroutines yield ~1.5M ops/s aggregate vs ~1.8M single-goroutine.
+UpsertParallel serializes on the single engine mutex, so 12 goroutines yield ~1.6M ops/s aggregate vs ~1.9M single-goroutine.
 
 ## Mutation queue
 
