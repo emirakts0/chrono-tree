@@ -96,6 +96,7 @@ type mutation struct {
 	op   mutOp
 	sid  SymbolID
 	e    entry
+	hi   Price         // for mutRemoveFired: the span's top price (e is its first entry)
 	done chan struct{} // for mutSync: closed once applied
 }
 
@@ -104,6 +105,9 @@ type mutOp uint8
 const (
 	mutInsert mutOp = iota
 	mutRemove
+	// mutRemoveFired removes every fired entry from e through price hi: a
+	// scan queues one of these instead of a mutRemove per fire.
+	mutRemoveFired
 	mutSync
 	mutClose // sentinel: Close enqueues it; the flusher drains to it and exits
 )
@@ -143,6 +147,9 @@ type Engine struct {
 	expiry    btype.Table[expEntry] // owned by the reaper only
 	parked    []*snapshot           // flusher-owned: retired snapshots awaiting reader drain
 	refBuf    []refClean            // flusher-owned: per-batch refs-cleanup scratch
+	firedBuf  []entry               // flusher-owned: one fired span's entries
+	bySym     map[SymbolID]*pending // flusher-owned: per-batch COW state
+	cmp       func(a, b entry) int  // the trees' comparator
 
 	mu   sync.Mutex // guards refs, live
 	refs map[AlertID]*alertRef
@@ -169,7 +176,7 @@ func New(cfg Config) *Engine {
 		dimWidth:  uint8(cfg.DimCount),
 		syms:      NewInterner(),
 		states:    make([]symbolState, cfg.MaxSymbols),
-		slots:     newSlotArena(cfg.MaxAlerts),
+		slots:     newSlotArena(),
 		mutQ:      newChunkQueue[mutation](mutQueueChunk),
 		expQ:      newChunkQueue[expCmd](expChunk),
 		expNotify: make(chan struct{}, 1),
@@ -177,6 +184,8 @@ func New(cfg Config) *Engine {
 		dueBuf:    make([]expEntry, 0, 1024), // grows to sweep high-water, ≤ maxPerSweep
 		triggers:  NewTriggerQueue(cfg.TriggerQueueSize),
 		refs:      make(map[AlertID]*alertRef),
+		bySym:     make(map[SymbolID]*pending),
+		cmp:       makeEntryCompare(uint8(cfg.DimCount)),
 		done:      make(chan struct{}),
 	}
 	e.flushWG.Add(1)

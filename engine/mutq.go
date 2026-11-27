@@ -27,7 +27,7 @@ type chunkQueue[T any] struct {
 	chunk   int        // items per chunk; fixed at construction
 }
 
-// chunkFreeCap caps the recycled-chunk free list (~25 MB for the mutation
+// chunkFreeCap caps the recycled-chunk free list (~23 MB for the mutation
 // queue's 4096-item chunks). A burst deeper than the cap allocates fresh
 // chunks and releases them as it drains, instead of growing retention to
 // the burst's peak depth permanently. Not cfg-driven, like mutQueueChunk.

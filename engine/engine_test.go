@@ -106,7 +106,7 @@ func TestCompareEntry(t *testing.T) {
 }
 
 func TestSlotArena(t *testing.T) {
-	a := newSlotArena(1000)
+	a := newSlotArena()
 	seen := map[uint32]bool{}
 	for i := 0; i < 100; i++ {
 		idx, _ := a.alloc()
@@ -690,10 +690,18 @@ func TestStateForOverLimitIsStable(t *testing.T) {
 	if _, err := e.stateFor("S1"); err != nil { // fills the table
 		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ { // rejected interning; repeat calls hit the fast path
+	for i := 0; i < 3; i++ {
 		if _, err := e.stateFor("SX"); err != ErrSymbolLimit {
 			t.Fatalf("call %d: err=%v, want ErrSymbolLimit", i, err)
 		}
+	}
+	// A rejected symbol must not be interned: the Interner never evicts, so
+	// a feed of unknown symbols would otherwise grow it without bound.
+	if _, ok := e.syms.Get("SX"); ok {
+		t.Fatal("over-limit symbol was interned")
+	}
+	if n := e.syms.Len(); n != 2 {
+		t.Fatalf("interned symbols = %d, want 2", n)
 	}
 }
 
@@ -1495,9 +1503,9 @@ func TestSameKeyUpsertRacingFireRemoval(t *testing.T) {
 	t.Fatal("replacement alert silently lost: live in ledger, invisible to Match")
 }
 
-// TestMatchOverLimitSymbolNoPanic pins the Match bounds bug: a symbol
-// interned past MaxSymbols is rejected by stateFor but stays in the
-// interner, so its sid indexes past states and Match used to panic.
+// TestMatchOverLimitSymbolNoPanic pins that ticks for a symbol rejected at
+// MaxSymbols are silent no-ops. (stateFor once interned such symbols anyway,
+// leaving a sid that indexed past states.)
 func TestMatchOverLimitSymbolNoPanic(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	cfg := DefaultConfig()
@@ -1513,8 +1521,7 @@ func TestMatchOverLimitSymbolNoPanic(t *testing.T) {
 	if _, err := e.stateFor("CX"); err != ErrSymbolLimit {
 		t.Fatalf("err=%v, want ErrSymbolLimit", err)
 	}
-	// "CX" is interned with sid == len(states) forever: ticks for it must be
-	// silent no-ops, not panics.
+	// "CX" was never interned: ticks for it must be silent no-ops.
 	for i := 0; i < 3; i++ {
 		e.Match(&Tick{Symbol: "CX", Bid: 1, Ask: 1, Mid: 1, Last: 1,
 			Present: TickAllPresent(), TS: 100})
@@ -1844,7 +1851,6 @@ func TestFireDoesNotAdoptRecycledSlotOccupant(t *testing.T) {
 	oldRef := e.refs[AlertID{1}]
 	e.mu.Unlock()
 	oldEnt := oldRef.e
-	sid := oldRef.sid
 	aIdx := entryIdx(oldEnt)
 	gen1 := e.slots.gen(aIdx)
 	if err := e.Cancel(AlertID{1}); err != nil {
@@ -1883,7 +1889,9 @@ func TestFireDoesNotAdoptRecycledSlotOccupant(t *testing.T) {
 	}
 	// The deferred-fire interleaving: exactly what a Match scan pinned on the
 	// pre-cancel snapshot does if preempted past the recycle grace.
-	e.fire(sid, &oldEnt, 100, 1<<40)
+	if got := e.fire(&oldEnt, 100, 1<<40); got != fireDead {
+		t.Fatalf("stale fire = %v, want fireDead", got)
+	}
 	// B's slot must be untouched by the stale fire.
 	if st := e.slots.status(bIdx); st != StatusActive {
 		t.Fatalf("stale fire adopted the recycled slot: B's status = %v, want StatusActive", st)
@@ -2562,24 +2570,29 @@ func TestTriggersDrainableAfterClose(t *testing.T) {
 	}
 }
 
-// TestSlotArenaExhaustionMessage pins the A2-1 fix: exhausting the arena
-// must fail with an explicit, actionable message — not a bare index out of
-// range from deep inside alloc. Sustained same-ID replace churn allocates
-// past the MaxAlerts-derived chunk bound while retired slots wait out the
-// recycle grace, so exhaustion is reachable in production configurations.
-func TestSlotArenaExhaustionMessage(t *testing.T) {
-	a := newSlotArena(4) // ceil(4/65536)=1 chunk + 1 margin = 2 chunks
-	defer func() {
-		r := recover()
-		if r == nil {
-			t.Fatal("expected panic on arena exhaustion")
+// TestSlotArenaOutgrowsMaxAlerts pins that the arena is not sized by
+// MaxAlerts: same-ID replace churn hands out a fresh slot per upsert while
+// retired ones wait out the recycle grace, so handouts in flight are bounded
+// by churn rate, not by the live cap. Sizing the chunk table from MaxAlerts
+// used to panic here.
+func TestSlotArenaOutgrowsMaxAlerts(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cfg := DefaultConfig()
+	cfg.MaxAlerts = 4
+	e := New(cfg)
+	defer e.Close()
+	const churn = 2*slotChunkSize + 1 // past the two chunks MaxAlerts=4 used to allow
+	for i := 0; i < churn; i++ {
+		if err := e.Upsert(testSpec(1, "CHURN", PriceBid, DirGTE, Price(i))); err != nil {
+			t.Fatalf("upsert %d: %v", i, err)
 		}
-		msg, ok := r.(string)
-		if !ok || msg != "chrono-tree: slot arena exhausted: increase MaxAlerts or ReaperInterval" {
-			t.Fatalf("panic = %v, want explicit exhaustion message", r)
-		}
-	}()
-	for i := 0; i < 2*slotChunkSize+1; i++ {
-		a.alloc()
+	}
+	e.Sync()
+	if s := e.Stats(); s.Live != 1 {
+		t.Fatalf("Live = %d after churn, want 1", s.Live)
+	}
+	e.Match(&Tick{Symbol: "CHURN", Bid: churn, Present: 1 << uint(PriceBid), TS: 100})
+	if got := drainTriggers(e); len(got) != 1 || got[0].ID != (AlertID{1}) {
+		t.Fatalf("triggers = %+v, want exactly the last handout", got)
 	}
 }

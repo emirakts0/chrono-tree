@@ -263,9 +263,9 @@ func TestSweepRemovalRetiresAndRecyclesSlot(t *testing.T) {
 	}
 }
 
-// TestSweepDrainsDueSetBeyondCap pins the len(due) >= maxPerSweep break
-// branch and the multi-tick remainder drain: a due set strictly larger than
-// sweep's 10,000 cap must be fully expired across consecutive ticks.
+// TestSweepDrainsDueSetBeyondCap pins the len(due) >= maxPerSweep chunking
+// end to end: a due set strictly larger than sweep's 10,000-entry scratch
+// buffer must be fully expired.
 func TestSweepDrainsDueSetBeyondCap(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	cfg := DefaultConfig()
@@ -450,7 +450,7 @@ func TestUpsertAfterSweepExpiryTerminal(t *testing.T) {
 	// Sweep's first half, exactly as sweep performs it: the terminal CAS plus
 	// its mutRemove. The dereg stands in for the flusher's refClean pass that
 	// would ride the removal. None of it is Synced yet.
-	ok := e.slots.casStatusAny(entryIdx(ref.e), StatusExpired, StatusActive)
+	ok := e.slots.casStatusAny(entryIdx(ref.e), entryGen(ref.e), StatusExpired, StatusActive)
 	if !ok {
 		t.Fatal("setup: CAS ACTIVE→EXPIRED failed")
 	}

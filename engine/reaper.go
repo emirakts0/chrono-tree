@@ -76,36 +76,39 @@ func (e *Engine) drainExp() {
 	e.expLen.Store(int64(e.expiry.Len()))
 }
 
-// sweep expires entries whose deadline has passed. Liveness is validated by
-// alertRef pointer identity against e.refs, which rules out fired,
-// cancelled, and replaced handouts without carrying a generation in the
-// entry. Recycle runs after sweep in this same goroutine — that ordering
-// is the ABA guard. The slot CAS decides exactly-once against racing fires
-// and cancels; the removal carries the ref's immutable entry, from which
-// the flusher derives the handout gen via entryGen.
+// sweep expires every entry whose deadline has passed. Liveness is validated
+// by alertRef pointer identity against e.refs, which rules out fired,
+// cancelled, and replaced handouts; the generation-checked slot CAS then
+// decides exactly-once against racing fires and cancels. The removal carries
+// the ref's immutable entry, from which the flusher derives the handout gen
+// via entryGen.
 func (e *Engine) sweep(now int64) {
+	// Bounds the scratch buffer, not the sweep: a deadline shared by millions
+	// of alerts drains in this tick, a chunk at a time.
 	const maxPerSweep = 10_000
-	due := e.dueBuf[:0]             // reaper-owned scratch, like expBuf
-	for x := range e.expiry.All() { // table is expiry-ordered
-		if x.expires > now || len(due) >= maxPerSweep {
+	for {
+		due := e.dueBuf[:0]             // reaper-owned scratch, like expBuf
+		for x := range e.expiry.All() { // table is expiry-ordered
+			if x.expires > now || len(due) >= maxPerSweep {
+				break
+			}
+			due = append(due, x)
+		}
+		e.dueBuf = due
+		for _, x := range due {
+			e.expiry.Delete(x) // after iteration completes; safe
+			e.mu.Lock()
+			ref, ok := e.refs[x.ref.e.id]
+			e.mu.Unlock()
+			if !ok || ref != x.ref {
+				continue // stale: fired, cancelled, or replaced since registration
+			}
+			if e.slots.casStatusAny(entryIdx(x.ref.e), entryGen(x.ref.e), StatusExpired, StatusActive, StatusPaused) {
+				_ = e.submit(mutation{op: mutRemove, sid: x.ref.sid, e: x.ref.e})
+			}
+		}
+		if len(due) < maxPerSweep {
 			break
-		}
-		due = append(due, x)
-	}
-	e.dueBuf = due
-	for _, x := range due {
-		e.expiry.Delete(x) // after iteration completes; safe
-		e.mu.Lock()
-		ref, ok := e.refs[x.ref.e.id]
-		e.mu.Unlock()
-		if !ok || ref != x.ref {
-			continue // stale: fired, cancelled, or replaced since registration
-		}
-		// The generation cannot change until the slot is retired,
-		// recycled, and re-handed — none of which can happen while this
-		// goroutine is in sweep.
-		if e.slots.casStatusAny(entryIdx(x.ref.e), StatusExpired, StatusActive, StatusPaused) {
-			_ = e.submit(mutation{op: mutRemove, sid: x.ref.sid, e: x.ref.e})
 		}
 	}
 	e.expLen.Store(int64(e.expiry.Len()))

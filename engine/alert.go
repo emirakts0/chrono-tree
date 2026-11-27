@@ -4,6 +4,7 @@ package engine
 
 import (
 	"bytes"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -168,20 +169,22 @@ func entryKeyMax(dims [dimMax]uint16, price Price) entry {
 
 // slotArena hands out dense uint32 indices into fixed-size chunks of atomic
 // status words. Chunks are allocated lazily under mu; the chunk-pointer
-// slice has fixed length so hot-path get() never sees a growing header.
+// slice has fixed length and spans the whole index space, so hot-path get()
+// never sees a growing header and churn can never run the arena out.
 //
 // Slot word layout: bits 0-7 status, bit 8 retired, bits 9-31 generation.
 // Two invariants:
 //   - gen gates staleness because alloc bumps the generation at every
 //     handout, so a reference built against an older generation is rejected
-//     by the generation check in fire (and retireGen's gen comparison)
-//     rather than by the CAS alone.
+//     by the generation check every transition carries (fire, casStatusAny,
+//     retireGen) rather than by timing.
 //   - retired dedupes removals: a mutRemove may land twice for one entry;
 //     retireGen sets the bit exactly once per handout, so only the first
 //     removal parks the slot.
 //
-// Freed slots wait a grace period (2× reaper interval, via recycle) before
-// reuse, so readers of old snapshots never touch a recycled slot.
+// Freed slots also wait a grace period (2× reaper interval, via recycle)
+// before reuse. That only keeps generations from churning on one slot; no
+// path relies on it for safety.
 type slotArena struct {
 	mu      sync.Mutex
 	chunks  []*slotChunk // fixed length, indexed idx>>slotChunkBits
@@ -204,10 +207,11 @@ const slotChunkSize = 1 << slotChunkBits
 const slotRetiredBit = uint32(1) << 8
 const slotGenShift = 9
 
-func newSlotArena(maxAlerts uint64) *slotArena {
-	n := (maxAlerts + slotChunkSize - 1) / slotChunkSize
-	n++ // margin for slots in flight (allocated, removal queued)
-	return &slotArena{chunks: make([]*slotChunk, n)}
+// newSlotArena sizes the chunk-pointer table for every uint32 index (512 KiB
+// of pointers). MaxAlerts bounds live alerts, not handouts: replace churn
+// keeps allocating while retired slots wait out the recycle grace.
+func newSlotArena() *slotArena {
+	return &slotArena{chunks: make([]*slotChunk, 1<<(32-slotChunkBits))}
 }
 
 func (a *slotArena) alloc() (idx, gen uint32) {
@@ -217,16 +221,15 @@ func (a *slotArena) alloc() (idx, gen uint32) {
 		idx = a.free[n-1]
 		a.free = a.free[:n-1]
 	} else {
+		if a.next == math.MaxUint32 {
+			// 2^32-1 handouts in flight at once (a 16 GiB arena); that index
+			// is also the Descend probe's sentinel.
+			panic("chrono-tree: slot index space exhausted")
+		}
 		idx = a.next
 		a.next++
 	}
 	ci := idx >> slotChunkBits
-	if int(ci) >= len(a.chunks) {
-		// Exhausted: sustained replace churn allocates past the MaxAlerts
-		// bound while retired slots wait out the recycle grace. Fail loudly
-		// instead of a bare index out of range.
-		panic("chrono-tree: slot arena exhausted: increase MaxAlerts or ReaperInterval")
-	}
 	if a.chunks[ci] == nil {
 		a.chunks[ci] = new(slotChunk)
 	}
@@ -279,17 +282,19 @@ func (a *slotArena) gen(idx uint32) uint32 {
 	return a.get(idx).Load() >> slotGenShift
 }
 
-// casStatusAny attempts the transition to from each of froms, retrying
-// while the word keeps moving between matched states. It carries no expected
-// generation: callers establish slot liveness by other means — the sweep by
-// ref-identity against e.refs, control-plane paths by holding the alert's
-// ref — while the full-word CAS itself preserves generation bits, so a
-// stale word from an older handout can never win. Not used by fire: the
-// variadic froms loop costs ~8% on fire-heavy serial scans.
-func (a *slotArena) casStatusAny(idx uint32, to Status, froms ...Status) bool {
+// casStatusAny attempts the transition to from each of froms for the handout
+// identified by gen, retrying while the word keeps moving between matched
+// states. A caller holding a ref the flusher has already retired — and whose
+// slot has since been re-handed — fails here instead of transitioning the
+// new occupant. Not used by fire: the variadic froms loop costs ~8% on
+// fire-heavy serial scans.
+func (a *slotArena) casStatusAny(idx, gen uint32, to Status, froms ...Status) bool {
 	s := a.get(idx)
 	for {
 		w := s.Load()
+		if w>>slotGenShift != gen {
+			return false
+		}
 		st := slotStatus(w)
 		matched := false
 		for _, from := range froms {
@@ -305,6 +310,12 @@ func (a *slotArena) casStatusAny(idx uint32, to Status, froms ...Status) bool {
 			return true
 		}
 	}
+}
+
+// triggered reports whether the handout identified by gen has fired.
+func (a *slotArena) triggered(idx, gen uint32) bool {
+	w := a.get(idx).Load()
+	return w>>slotGenShift == gen && slotStatus(w) == StatusTriggered
 }
 
 // retire parks a freed slot until recycle moves it past its grace period.

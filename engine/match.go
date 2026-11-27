@@ -1,5 +1,7 @@
 package engine
 
+import "math"
+
 // Tick is a market tick. Present is a bitmask of PriceType bits for the
 // quote fields the feed carries; absent fields are not evaluated.
 type Tick struct {
@@ -50,8 +52,8 @@ func (e *Engine) Match(t *Tick) {
 	if !ok {
 		return
 	}
-	// Same guard stateFor has: a symbol interned past MaxSymbols has no
-	// snapshot, and indexing states with it would panic.
+	// Defensive: stateFor never interns past MaxSymbols, so an interned sid
+	// is always in range.
 	if uint64(sid) >= uint64(len(e.states)) {
 		return
 	}
@@ -69,61 +71,138 @@ func (e *Engine) Match(t *Tick) {
 		}
 	}
 	defer snap.unpin()
+	edges := snap.edges(dims, e.dimWidth)
+	if edges == nil {
+		return // no alert on this symbol carries the tick's dims
+	}
 	for pt := PriceType(0); pt < priceTypeCount; pt++ {
 		if t.Present&(1<<uint(pt)) == 0 {
 			continue
 		}
 		price := priceOf(t, pt)
-		// GTE: descend from the tick price downward — every target <= price
-		// qualifies. Scan stops the moment the dim block ends, since entries
-		// arrive in descending (dims, price, id) order.
-		for en := range snap.trees[treeIndex(pt, DirGTE)].Descend(entryKeyMax(dims, price)) {
-			if e.dimWidth > 0 && en.dims != dims {
-				break
-			}
-			e.fire(sid, &en, price, t.TS)
-		}
-		// LTE: ascend from the tick price upward — every target >= price
-		// qualifies. Same dim-block stop, mirrored.
-		for en := range snap.trees[treeIndex(pt, DirLTE)].Ascend(entryKey(dims, price)) {
-			if e.dimWidth > 0 && en.dims != dims {
-				break
-			}
-			e.fire(sid, &en, price, t.TS)
-		}
+		e.scanGTE(sid, snap, edges, pt, dims, price, t.TS)
+		e.scanLTE(sid, snap, edges, pt, dims, price, t.TS)
 	}
 }
 
-// fire performs the exactly-once transition for one candidate entry: lazy
-// validity window, CAS ACTIVE→TRIGGERED, dispatch, reliable removal enqueue.
-func (e *Engine) fire(sid SymbolID, en *entry, price Price, ts int64) {
-	if ts < en.validFrom {
+// scanGTE fires every live target at or below price: it descends from the
+// tick price to the tree's edge, below which everything is already consumed.
+// One removal covering the fired span is queued per scan, not per fire.
+func (e *Engine) scanGTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceType,
+	dims [dimMax]uint16, price Price, ts int64) {
+	ti := treeIndex(pt, DirGTE)
+	edge := &edges[ti]
+	floor := Price(edge.Load())
+	if price < floor {
 		return
 	}
-	if en.expires != 0 && ts >= en.expires {
+	// The new edge: the lowest live target seen, or just past the tick price
+	// when the whole range turned out consumed.
+	next := price
+	if price < math.MaxInt64 {
+		next = price + 1
+	}
+	var lo entry // fired span: from lo through price hi, in tree order
+	var hi Price
+	fired := false
+	for en := range snap.trees[ti].Descend(entryKeyMax(dims, price)) {
+		if en.price < floor || (e.dimWidth > 0 && en.dims != dims) {
+			break
+		}
+		switch e.fire(&en, price, ts) {
+		case fireHit:
+			if !fired {
+				hi, fired = en.price, true
+			}
+			lo = en
+		case fireLive:
+			next = en.price
+		}
+	}
+	raise(edge, int64(next))
+	if fired {
+		e.mutQ.enqueue(mutation{op: mutRemoveFired, sid: sid, e: lo, hi: hi})
+	}
+}
+
+// scanLTE mirrors scanGTE: it ascends from the tick price to the edge, above
+// which everything is already consumed.
+func (e *Engine) scanLTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceType,
+	dims [dimMax]uint16, price Price, ts int64) {
+	ti := treeIndex(pt, DirLTE)
+	edge := &edges[ti]
+	ceil := Price(edge.Load())
+	if price > ceil {
 		return
+	}
+	next := price
+	if price > math.MinInt64 {
+		next = price - 1
+	}
+	var lo entry
+	var hi Price
+	fired := false
+	for en := range snap.trees[ti].Ascend(entryKey(dims, price)) {
+		if en.price > ceil || (e.dimWidth > 0 && en.dims != dims) {
+			break
+		}
+		switch e.fire(&en, price, ts) {
+		case fireHit:
+			if !fired {
+				lo, fired = en, true
+			}
+			hi = en.price
+		case fireLive:
+			next = en.price
+		}
+	}
+	lower(edge, int64(next))
+	if fired {
+		e.mutQ.enqueue(mutation{op: mutRemoveFired, sid: sid, e: lo, hi: hi})
+	}
+}
+
+// fireResult is what one candidate turned out to be. fireDead is permanent
+// for a handout, which is what lets a scan move the tree's edge past it.
+type fireResult uint8
+
+const (
+	fireDead fireResult = iota // terminal, or its slot serves a newer handout
+	fireLive                   // paused or outside its validity window: may fire on a later tick
+	fireHit                    // this call won ACTIVE→TRIGGERED
+)
+
+// fire performs the exactly-once transition for one candidate entry: lazy
+// validity window, CAS ACTIVE→TRIGGERED, dispatch. The winner's scan queues
+// the tree removal.
+func (e *Engine) fire(en *entry, price Price, ts int64) fireResult {
+	if ts < en.validFrom {
+		return fireLive
+	}
+	if en.expires != 0 && ts >= en.expires {
+		return fireLive // ticks are not ordered by TS; the reaper retires it
 	}
 	s := e.slots.get(entryIdx(*en))
 	for {
 		cur := s.Load()
-		if slotStatus(cur) != StatusActive {
-			return // paused, or already fired/retired by another path
-		}
 		if cur>>slotGenShift != entryGen(*en) {
 			// The slot was retired, recycled, and re-handed since this
 			// entry was published: it now serves a newer handout, and
-			// firing here would adopt that occupant. Abandon the stale
-			// candidate — the occupant's own lifecycle owns the slot.
-			return
+			// firing here would adopt that occupant.
+			return fireDead
 		}
-		// Full-word CAS preserves the generation, and the loop above already
-		// verified it against the entry's handout gen. Inlined rather than
-		// casStatusAny: the helper's variadic froms loop costs ~8% on
-		// fire-heavy serial scans.
+		switch slotStatus(cur) {
+		case StatusActive:
+		case StatusPaused:
+			return fireLive
+		default:
+			return fireDead // already fired, cancelled, or expired
+		}
+		// Full-word CAS preserves the generation checked above.
 		if s.CompareAndSwap(cur, cur&^0xff|uint32(StatusTriggered)) {
 			break
 		}
 	}
 	e.triggers.TryPush(Trigger{ID: en.id, Price: price, TS: ts})
-	e.mutQ.enqueue(mutation{op: mutRemove, sid: sid, e: *en})
+	return fireHit
 }

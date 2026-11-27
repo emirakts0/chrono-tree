@@ -1,19 +1,23 @@
 package engine
 
-import "time"
+import (
+	"math"
+	"slices"
+	"time"
+)
 
-// stateFor interns sym and guarantees an initial published snapshot.
+// stateFor interns sym and guarantees an initial published snapshot. The
+// limit is checked before interning: the Interner never evicts, so a symbol
+// interned past MaxSymbols would be memory a rejected upsert leaks forever.
+// Callers serialize on e.mu, so the check and the intern cannot be split.
 func (e *Engine) stateFor(sym string) (SymbolID, error) {
 	if sid, ok := e.syms.Get(sym); ok {
-		if uint64(sid) < uint64(len(e.states)) {
-			return sid, nil
-		}
+		return sid, nil
+	}
+	if e.syms.Len() >= uint64(len(e.states)) {
 		return 0, ErrSymbolLimit
 	}
 	sid := e.syms.Intern(sym)
-	if uint64(sid) >= uint64(len(e.states)) {
-		return 0, ErrSymbolLimit
-	}
 	st := &e.states[sid]
 	if st.snap.Load() == nil {
 		st.snap.CompareAndSwap(nil, newSnapshot(e.dimWidth))
@@ -66,10 +70,74 @@ func (e *Engine) runFlusher() {
 }
 
 // refClean is one pending refs-map cleanup item: delete e.refs[id] only if
-// the ref still points at the removed entry's slot.
+// the ref is still the removed handout (meta packs its slot idx and gen).
 type refClean struct {
-	id  AlertID
-	idx uint32
+	id   AlertID
+	meta uint64
+}
+
+// pending is one symbol's copy-on-write state while a batch is applied.
+type pending struct {
+	st     *symbolState
+	old    *snapshot
+	next   *snapshot
+	blocks bool             // next.blocks is a private clone
+	fresh  []*edgeSet       // edge sets created for this batch, not yet published
+	lost   [][dimMax]uint16 // dims blocks that lost entries: edge-set prune candidates
+
+	freshBuf [2]*edgeSet // backs fresh: a batch rarely inserts into more blocks
+}
+
+// ownBlocks makes next.blocks safe to modify: until then it is the slice
+// the old snapshot's readers are searching. The clone leaves room for one
+// more block, the common growth.
+func (p *pending) ownBlocks() {
+	if !p.blocks {
+		p.next.blocks = append(make([]blockEdges, 0, len(p.next.blocks)+1), p.next.blocks...)
+		p.blocks = true
+	}
+}
+
+// edgesForInsert returns the edge set of a dims block that is gaining an
+// entry. The block's published set stays with the old snapshot's readers
+// (see edgeSet); the first insert of a batch swaps in a copy.
+func (e *Engine) edgesForInsert(p *pending, dims [dimMax]uint16) *edgeSet {
+	i, ok := findBlock(p.next.blocks, dims, e.dimWidth)
+	if ok && slices.Contains(p.fresh, p.next.blocks[i].set) {
+		return p.next.blocks[i].set
+	}
+	set := newEdgeSet()
+	p.ownBlocks()
+	if ok {
+		for ti := range set {
+			set[ti].Store(p.next.blocks[i].set[ti].Load())
+		}
+		p.next.blocks[i].set = set
+	} else {
+		p.next.blocks = slices.Insert(p.next.blocks, i, blockEdges{dims: dims, set: set})
+	}
+	p.fresh = append(p.fresh, set)
+	return set
+}
+
+// noteLoss records that a dims block lost entries in this batch.
+func (p *pending) noteLoss(dims [dimMax]uint16) {
+	if n := len(p.lost); n == 0 || p.lost[n-1] != dims {
+		p.lost = append(p.lost, dims)
+	}
+}
+
+// blockEmpty reports whether no tree of s holds an entry of the dims block.
+func (e *Engine) blockEmpty(s *snapshot, dims [dimMax]uint16) bool {
+	for ti := range s.trees {
+		for en := range s.trees[ti].Ascend(entryKey(dims, math.MinInt64)) {
+			if compareDims(en.dims, dims, e.dimWidth) == 0 {
+				return false
+			}
+			break
+		}
+	}
+	return true
 }
 
 // applyBatch applies ops grouped by symbol so each symbol is copied once,
@@ -77,16 +145,12 @@ type refClean struct {
 // It reports whether the mutClose sentinel was in the batch: everything
 // before it has been applied, and the flusher must exit.
 func (e *Engine) applyBatch(batch []mutation) (stop bool) {
-	type pending struct {
-		st   *symbolState
-		old  *snapshot
-		next *snapshot
-	}
-	bySym := make(map[SymbolID]*pending) // cold path; map is fine
-	now := time.Now()                    // one clock read per batch
-	removals := e.refBuf[:0]             // flusher-owned scratch; no per-batch alloc
+	bySym := e.bySym         // cold path; map is fine
+	now := time.Now()        // one clock read per batch
+	removals := e.refBuf[:0] // flusher-owned scratch; no per-batch alloc
 	var syncs []chan struct{}
-	for _, m := range batch {
+	for i := range batch {
+		m := &batch[i]
 		switch m.op {
 		case mutSync:
 			syncs = append(syncs, m.done)
@@ -103,25 +167,58 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 			st := &e.states[m.sid]
 			old := st.snap.Load()
 			p = &pending{st: st, old: old, next: old.copy()}
+			p.fresh = p.freshBuf[:0]
 			bySym[m.sid] = p
 		}
+		ti := treeIndex(m.e.priceType(), m.e.direction())
+		tree := &p.next.trees[ti]
 		switch m.op {
 		case mutInsert:
-			p.next.trees[treeIndex(m.e.priceType(), m.e.direction())].Insert(m.e)
+			tree.Insert(m.e)
+			// The new target is live: pull the block's edge back over it.
+			edge := &e.edgesForInsert(p, m.e.dims)[ti]
+			if price := int64(m.e.price); m.e.direction() == DirLTE {
+				edge.Store(max(edge.Load(), price))
+			} else {
+				edge.Store(min(edge.Load(), price))
+			}
 		case mutRemove:
-			p.next.trees[treeIndex(m.e.priceType(), m.e.direction())].Delete(m.e)
+			if _, ok := tree.Delete(m.e); ok {
+				p.noteLoss(m.e.dims)
+			}
 			// Retire the slot (gen-gated, duplicate removals park at most
 			// once); refs/live cleanup is deferred to one locked pass below.
 			e.slots.retireGen(entryIdx(m.e), entryGen(m.e), now)
-			removals = append(removals, refClean{id: m.e.id, idx: entryIdx(m.e)})
+			removals = append(removals, refClean{id: m.e.id, meta: m.e.meta})
+		case mutRemoveFired:
+			// Only fired entries go: anything else in the span is either
+			// live or owned by its own mutRemove.
+			fired := e.firedBuf[:0]
+			end := entryKeyMax(m.e.dims, m.hi)
+			for en := range tree.Ascend(m.e) {
+				if e.cmp(en, end) > 0 {
+					break
+				}
+				if e.slots.triggered(entryIdx(en), entryGen(en)) {
+					fired = append(fired, en)
+				}
+			}
+			for i := range fired {
+				tree.Delete(fired[i])
+				e.slots.retireGen(entryIdx(fired[i]), entryGen(fired[i]), now)
+				removals = append(removals, refClean{id: fired[i].id, meta: fired[i].meta})
+			}
+			if len(fired) > 0 {
+				p.noteLoss(m.e.dims)
+			}
+			e.firedBuf = fired
 		}
 	}
-	// One refs pass per batch, not per removal: only a ref whose idx still
-	// equals the removed entry's is deleted — a same-ID upsert may have
-	// replaced it.
+	// One refs pass per batch, not per removal: only a ref that is still the
+	// removed handout is deleted — a same-ID upsert may have replaced it.
 	e.mu.Lock()
 	for _, r := range removals {
-		if ref, ok := e.refs[r.id]; ok && entryIdx(ref.e) == r.idx {
+		if ref, ok := e.refs[r.id]; ok && ref.e.meta == r.meta {
 			delete(e.refs, r.id)
 			e.live--
 			// The removed handout is terminal; drop its expiry
@@ -133,11 +230,20 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 	e.mu.Unlock()
 	e.refBuf = removals // keep capacity for the next batch
 	for _, p := range bySym {
+		// A block left without entries drops its edge set, so the table
+		// tracks live blocks instead of every dims value ever seen.
+		for _, dims := range p.lost {
+			if i, ok := findBlock(p.next.blocks, dims, e.dimWidth); ok && e.blockEmpty(p.next, dims) {
+				p.ownBlocks()
+				p.next.blocks = slices.Delete(p.next.blocks, i, i+1)
+			}
+		}
 		p.st.snap.Store(p.next)
 		if !p.old.retireRelease() {
 			e.parked = append(e.parked, p.old)
 		}
 	}
+	clear(bySym)
 	// Release parked snapshots whose readers have drained.
 	alive := e.parked[:0]
 	for _, s := range e.parked {
@@ -199,7 +305,7 @@ func (e *Engine) Upsert(a AlertSpec) error {
 		// Gated replace: queue the old entry's removal only if we win the
 		// CAS to CANCELLED. A terminal slot means another path already owns
 		// the removal — a second one would retire the slot twice.
-		if e.slots.casStatusAny(entryIdx(ref.e), StatusCancelled, StatusActive, StatusPaused) {
+		if e.slots.casStatusAny(entryIdx(ref.e), entryGen(ref.e), StatusCancelled, StatusActive, StatusPaused) {
 			replace = mutation{op: mutRemove, sid: ref.sid, e: ref.e}
 			hasReplace = true
 		}
@@ -284,7 +390,7 @@ func (e *Engine) removeIfLive(id AlertID, want Status) (mutation, error) {
 	if !ok {
 		return mutation{}, ErrNotFound
 	}
-	if !e.slots.casStatusAny(entryIdx(ref.e), want, StatusActive, StatusPaused) {
+	if !e.slots.casStatusAny(entryIdx(ref.e), entryGen(ref.e), want, StatusActive, StatusPaused) {
 		return mutation{}, ErrInvalidTransition
 	}
 	e.deregExpiry(ref)
@@ -307,7 +413,11 @@ func (e *Engine) Status(id AlertID) (Status, bool) {
 	if !ok {
 		return StatusZero, false
 	}
-	return e.slots.status(entryIdx(ref.e)), true
+	w := e.slots.get(entryIdx(ref.e)).Load()
+	if w>>slotGenShift != entryGen(ref.e) {
+		return StatusZero, false // removed and its slot re-handed; the ledger is about to follow
+	}
+	return slotStatus(w), true
 }
 
 // SetStatus transitions an alert between ACTIVE and PAUSED, or cancels it.
@@ -338,6 +448,9 @@ func (e *Engine) SetStatus(id AlertID, target Status) error {
 	s := e.slots.get(entryIdx(ref.e))
 	for {
 		w := s.Load()
+		if w>>slotGenShift != entryGen(ref.e) {
+			return ErrNotFound // removed and its slot re-handed; never touch the new occupant
+		}
 		switch slotStatus(w) {
 		case from:
 			if s.CompareAndSwap(w, w&^0xff|uint32(to)) {
