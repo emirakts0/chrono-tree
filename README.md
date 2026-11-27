@@ -43,8 +43,8 @@ flowchart LR
 
     subgraph DP["DATA PLANE · non-blocking hot path"]
         direction TB
-        IN["Symbol Interning<br/>string → uint32 · 0 alloc"]
-        SNAP["Snapshot Load<br/>atomic.Pointer · pin/unpin"]
+        IN["Symbol id<br/>resolved once · Symbol()"]
+        SNAP["Snapshot Load<br/>atomic.Pointer · read-only"]
         TREES["8 B-Trees per symbol<br/>4 price types × 2 directions<br/>key: (dims, price, id, idx)<br/>GTE descends · LTE ascends"]
         CAS["Exactly-Once Gate<br/>validity window → CAS<br/>ACTIVE → TRIGGERED"]
         RING["Trigger Queue<br/>bounded · drop-and-count"]
@@ -68,9 +68,9 @@ flowchart LR
 
     OUT["Consumer<br/>Pop / PopBatch / C"]
 
-    T -- "Match()" --> IN
+    T -- "Match(sid, tick)" --> IN
     RING --> OUT
-    FL -. "atomic publish · retire, await readers" .-> SNAP
+    FL -. "atomic publish" .-> SNAP
     CAS -. "removal (applied by flusher)" .-> MQ
     RP -. "expiry removals" .-> MQ
     API -. "register / dereg (expQ)" .-> EXQ
@@ -104,7 +104,10 @@ One package, no network, no I/O — everything follows one decision:
   so every visited entry qualifies by construction.
 - **Publication** — upserts and cancels batch through the unbounded, lossless
   mutation queue to a single flusher, which applies them to tree copies and
-  publishes with one atomic store (RCU). Firing cannot mutate a snapshot: the
+  publishes with one atomic store (RCU). A tick only loads that pointer: no
+  reader count, no teardown — a superseded snapshot is the GC's once the
+  scans holding it return, so ticks on one symbol scale across cores and
+  `Close` never waits on `Match`. Firing cannot mutate a snapshot: the
   CAS flips a status slot, and one queued removal per scan hands the fired
   span to the flusher. Until it lands, a per-snapshot edge marks how far each
   tree is already consumed, so later ticks skip the fired backlog instead of
@@ -142,48 +145,48 @@ Fires pinned at 50k across all `SweepHold*` runs; population scales 100k → 5M.
 
 | benchmark | ns/op | B/op | allocs/op | |
 |---|---:|---:|---:|---|
-| SweepHold100k-g1 | 74.12 | 18 | 0 | 100k alerts, 50k fires, no match dims |
-| SweepHold100k-g4 | 21.69 | 19 | 0 | |
-| **SweepHold100k-g12** | **11.17** | **7** | **0** | |
-| SweepHold1M-g1 | 91.55 | 23 | 0 | 1M alerts, 50k fires |
-| SweepHold1M-g4 | 20.51 | 12 | 0 | |
-| **SweepHold1M-g12** | **10.67** | **5** | **0** | |
-| SweepHold5M-g1 | 96.29 | 16 | 0 | 5M alerts, 50k fires |
-| SweepHold5M-g4 | 24.08 | 11 | 0 | |
-| **SweepHold5M-g12** | **9.782** | **4** | **0** | |
-| SweepHold100kDims-g1 | 139.7 | 21 | 0 | SweepHold100k with 2 match dims |
-| SweepHold100kDims-g4 | 45.96 | 33 | 0 | |
-| **SweepHold100kDims-g12** | **17.70** | **16** | **0** | |
-| SweepHold1MDims-g1 | 162.7 | 77 | 0 | SweepHold1M with 2 match dims |
-| SweepHold1MDims-g4 | 44.04 | 69 | 0 | |
-| **SweepHold1MDims-g12** | **27.59** | **14** | **0** | |
-| SweepHold5MDims-g1 | 253.2 | 58 | 0 | SweepHold5M with 2 match dims |
-| SweepHold5MDims-g4 | 44.51 | 66 | 0 | |
-| **SweepHold5MDims-g12** | **19.93** | **14** | **0** | |
+| SweepHold100k-g1 | 33.57 | 8 | 0 | 100k alerts, 50k fires, no match dims |
+| SweepHold100k-g4 | 12.37 | 8 | 0 | |
+| **SweepHold100k-g12** | **6.109** | **5** | **0** | |
+| SweepHold1M-g1 | 50.42 | 12 | 0 | 1M alerts, 50k fires |
+| SweepHold1M-g4 | 11.40 | 6 | 0 | |
+| **SweepHold1M-g12** | **8.068** | **3** | **0** | |
+| SweepHold5M-g1 | 32.80 | 6 | 0 | 5M alerts, 50k fires |
+| SweepHold5M-g4 | 10.64 | 9 | 0 | |
+| **SweepHold5M-g12** | **6.066** | **2** | **0** | |
+| SweepHold100kDims-g1 | 120.9 | 23 | 0 | SweepHold100k with 2 match dims |
+| SweepHold100kDims-g4 | 33.93 | 26 | 0 | |
+| **SweepHold100kDims-g12** | **15.59** | **14** | **0** | |
+| SweepHold1MDims-g1 | 163.0 | 75 | 0 | SweepHold1M with 2 match dims |
+| SweepHold1MDims-g4 | 40.62 | 31 | 0 | |
+| **SweepHold1MDims-g12** | **17.20** | **11** | **0** | |
+| SweepHold5MDims-g1 | 188.3 | 72 | 0 | SweepHold5M with 2 match dims |
+| SweepHold5MDims-g4 | 48.11 | 30 | 0 | |
+| **SweepHold5MDims-g12** | **19.92** | **11** | **0** | |
 
 Sustained-load sweep (`Sweep*`): the same timeframe with fires proportional to
 population (50–70%).
 
 | benchmark | ns/op | B/op | allocs/op | |
 |---|---:|---:|---:|---|
-| Sweep100k-g1 | 89.72 | 22 | 0 | 100k alerts across 500 symbols, no match dims |
-| Sweep100k-g4 | 23.33 | 15 | 0 | |
-| **Sweep100k-g12** | **9.474** | **7** | **0** | |
-| Sweep1M-g1 | 126.0 | 44 | 0 | 1M alerts across the same 500 symbols |
-| Sweep1M-g4 | 27.66 | 12 | 0 | |
-| **Sweep1M-g12** | **13.71** | **5** | **0** | |
-| Sweep5M-g1 | 261.6 | 65 | 0 | 5M alerts across the same 500 symbols |
-| Sweep5M-g4 | 65.43 | 27 | 0 | |
-| **Sweep5M-g12** | **41.15** | **10** | **0** | |
-| Sweep100kDims-g1 | 142.3 | 23 | 0 | Sweep100k with 2 match dims |
-| Sweep100kDims-g4 | 44.87 | 30 | 0 | |
-| **Sweep100kDims-g12** | **20.60** | **14** | **0** | |
-| Sweep1MDims-g1 | 281.7 | 85 | 0 | Sweep1M with 2 match dims |
-| Sweep1MDims-g4 | 71.84 | 68 | 0 | |
-| **Sweep1MDims-g12** | **48.63** | **39** | **0** | |
-| Sweep5MDims-g1 | 578.1 | 100 | 0 | Sweep5M with 2 match dims |
-| Sweep5MDims-g4 | 115.3 | 49 | 0 | |
-| **Sweep5MDims-g12** | **65.13** | **24** | **0** | |
+| Sweep100k-g1 | 29.19 | 7 | 0 | 100k alerts across 500 symbols, no match dims |
+| Sweep100k-g4 | 10.09 | 9 | 0 | |
+| **Sweep100k-g12** | **6.805** | **5** | **0** | |
+| Sweep1M-g1 | 83.62 | 29 | 0 | 1M alerts across the same 500 symbols |
+| Sweep1M-g4 | 20.13 | 9 | 0 | |
+| **Sweep1M-g12** | **11.45** | **5** | **0** | |
+| Sweep5M-g1 | 225.2 | 44 | 0 | 5M alerts across the same 500 symbols |
+| Sweep5M-g4 | 63.51 | 23 | 0 | |
+| **Sweep5M-g12** | **45.49** | **10** | **0** | |
+| Sweep100kDims-g1 | 120.7 | 22 | 0 | Sweep100k with 2 match dims |
+| Sweep100kDims-g4 | 34.96 | 17 | 0 | |
+| **Sweep100kDims-g12** | **17.58** | **11** | **0** | |
+| Sweep1MDims-g1 | 270.9 | 74 | 0 | Sweep1M with 2 match dims |
+| Sweep1MDims-g4 | 70.04 | 58 | 0 | |
+| **Sweep1MDims-g12** | **50.37** | **29** | **0** | |
+| Sweep5MDims-g1 | 590.2 | 62 | 0 | Sweep5M with 2 match dims |
+| Sweep5MDims-g4 | 113.3 | 40 | 0 | |
+| **Sweep5MDims-g12** | **63.97** | **27** | **0** | |
 
 Sustained-load sweep, both families: 500 symbols, 1.2M ticks per scenario,
 price-band frontiers advancing.

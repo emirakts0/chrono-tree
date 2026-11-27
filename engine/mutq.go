@@ -31,6 +31,9 @@ type chunkQueue[T any] struct {
 // queue's 4096-item chunks). A burst deeper than the cap allocates fresh
 // chunks and releases them as it drains, instead of growing retention to
 // the burst's peak depth permanently. Not cfg-driven, like mutQueueChunk.
+// The retention buys burst absorption: at a cap of 4, a twelve-core fire
+// burst reallocates chunks under the queue lock and Sweep1MDims-g12 slows
+// ~15%.
 const chunkFreeCap = 64
 
 // qChunk is one fixed-size link of the queue. When populated, all chunks

@@ -13,36 +13,56 @@ go test ./engine -run '^$' -bench='Upsert|Cancel|FireRemoval|SyncLatency|MutQ' -
 
 | Benchmark | g1 ns/op | g4 ns/op | g12 ns/op |
 |---|---:|---:|---:|
-| SweepHold100k | 74.12 | 21.69 | 11.17 |
-| SweepHold1M | 91.55 | 20.51 | 10.67 |
-| SweepHold5M | 96.29 | 24.08 | 9.782 |
-| SweepHold100kDims | 139.7 | 45.96 | 17.70 |
-| SweepHold1MDims | 162.7 | 44.04 | 27.59 |
-| SweepHold5MDims | 253.2 | 44.51 | 19.93 |
+| SweepHold100k | 33.57 | 12.37 | 6.109 |
+| SweepHold1M | 50.42 | 11.40 | 8.068 |
+| SweepHold5M | 32.80 | 10.64 | 6.066 |
+| SweepHold100kDims | 120.9 | 33.93 | 15.59 |
+| SweepHold1MDims | 163.0 | 40.62 | 17.20 |
+| SweepHold5MDims | 188.3 | 48.11 | 19.92 |
 
 ## Sweep (fires proportional to population, 50–70%)
 
 | Benchmark | g1 ns/op | g4 ns/op | g12 ns/op |
 |---|---:|---:|---:|
-| Sweep100k | 89.72 | 23.33 | 9.474 |
-| Sweep1M | 126.0 | 27.66 | 13.71 |
-| Sweep5M | 261.6 | 65.43 | 41.15 |
-| Sweep100kDims | 142.3 | 44.87 | 20.60 |
-| Sweep1MDims | 281.7 | 71.84 | 48.63 |
-| Sweep5MDims | 578.1 | 115.3 | 65.13 |
+| Sweep100k | 29.19 | 10.09 | 6.805 |
+| Sweep1M | 83.62 | 20.13 | 11.45 |
+| Sweep5M | 225.2 | 63.51 | 45.49 |
+| Sweep100kDims | 120.7 | 34.96 | 17.58 |
+| Sweep1MDims | 270.9 | 70.04 | 50.37 |
+| Sweep5MDims | 590.2 | 113.3 | 63.97 |
+
+## Tick overhead (a tick that crosses nothing; 100k alerts, 500 symbols)
+
+```
+go test ./engine -run '^$' -bench='MatchIdle' -count=3
+```
+
+| Benchmark | ns/op | |
+|---|---:|---|
+| MatchIdle | 12.76 | one goroutine, rotating over the symbols |
+| MatchIdleSameSymbol | 2.972 | 12 goroutines ticking one symbol |
+
+Interleaved against the build before these three changes, same machine
+state: MatchIdle 54 → 15, MatchIdleSameSymbol 39 → 3.5.
+
+- a tick loads the snapshot pointer and nothing else — reader pinning wrote
+  one shared counter per tick, so a hot symbol ran no faster on twelve cores
+  than on one;
+- `Match` takes a resolved symbol id instead of hashing a string per tick;
+- a tick that crosses neither edge of a tree never calls into its scan.
 
 ## Control plane
 
 | Benchmark | ns/op | B/op | allocs/op |
 |---|---:|---:|---:|
-| Upsert | 524.0 | 1378 | 1 |
-| UpsertReplace | 475.5 | 1336 | 1 |
-| UpsertParallel | 626.7 | 1546 | 1 |
-| Cancel | 319.9 | 500 | 0 |
-| FireRemoval | 28.97 | 0 | 0 |
-| SyncLatency | 8632 | 18346 | 10 |
+| Upsert | 545.2 | 1393 | 1 |
+| UpsertReplace | 472.1 | 1250 | 1 |
+| UpsertParallel | 661.4 | 1593 | 1 |
+| Cancel | 351.7 | 628 | 0 |
+| FireRemoval | 29.50 | 0 | 0 |
+| SyncLatency | 8064 | 18575 | 10 |
 
-UpsertParallel serializes on the single engine mutex, so 12 goroutines yield ~1.6M ops/s aggregate vs ~1.9M single-goroutine.
+UpsertParallel serializes on the single engine mutex, so 12 goroutines yield ~1.5M ops/s aggregate vs ~1.8M single-goroutine.
 
 ## Mutation queue
 

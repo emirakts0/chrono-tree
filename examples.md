@@ -63,9 +63,14 @@ func main() {
 	}
 	e.Sync() // optional: wait until the control plane is published
 
+	// Resolve the symbol once per feed; ok is false until the first alert on
+	// the symbol has been upserted.
+	sid, ok := e.Symbol("BTCUSDT")
+	if !ok {
+		panic("no alert on BTCUSDT")
+	}
 	// Feed a tick: never blocks, never allocates, never errors.
-	e.Match(&engine.Tick{
-		Symbol:  "BTCUSDT",
+	e.Match(sid, &engine.Tick{
 		Last:    10151, // 101.51 in base units
 		Present: 1 << uint(engine.PriceLast),
 		TS:      time.Now().UnixNano(),
@@ -112,8 +117,12 @@ e.Sync()                             // everything submitted so far is published
 ## Match contract
 
 - Call from any number of goroutines concurrently; symbols proceed
-  independently.
-- Silent no-op on unknown symbols, `Present: 0`, malformed dims, or a closed
+  independently, and ticks on one symbol share nothing they write — a hot
+  symbol scales across cores too.
+- A tick addresses its symbol by id: resolve it once with `Symbol` and keep
+  it with the feed's per-symbol state, so no tick pays for a string hash. An
+  unresolved symbol has no alerts — there is nothing to tick.
+- Silent no-op on a symbol id the engine never handed out, `Present: 0`, malformed dims, or a closed
   engine.
 - Exactly-once: when two ticks cross the same alert, the CAS winner fires and
   the loser observes `TRIGGERED`.

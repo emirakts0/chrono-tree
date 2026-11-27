@@ -27,9 +27,9 @@ const (
 // exact number of alerts the schedule fires.
 type sweepSchedule struct {
 	alerts    [][]AlertSpec
-	ticks     [][]Tick
-	total     int // total ticks across all symbols
-	wantFires int // oracle: alerts crossed by the tick frontiers
+	ticks     [][]Tick // per symbol; the symbol is alerts[sym][0].Symbol
+	total     int      // total ticks across all symbols
+	wantFires int      // oracle: alerts crossed by the tick frontiers
 }
 
 // comboDims returns the dim vector for permutation c (0..8): (c/3, c%3).
@@ -150,7 +150,7 @@ func genSweep(seed int64, alerts, fixedFires int, dimmed bool) *sweepSchedule {
 				if p > maxGTE[c] {
 					maxGTE[c] = p
 				}
-				secTicks = append(secTicks, Tick{Symbol: symName, Last: p,
+				secTicks = append(secTicks, Tick{Last: p,
 					Present: 1 << uint(PriceLast), TS: int64(1)<<40 + int64(tickIdx),
 					Dims: comboDims(c)})
 				tickIdx++
@@ -161,7 +161,7 @@ func genSweep(seed int64, alerts, fixedFires int, dimmed bool) *sweepSchedule {
 				if p < minLTE[c] {
 					minLTE[c] = p
 				}
-				secTicks = append(secTicks, Tick{Symbol: symName, Last: p,
+				secTicks = append(secTicks, Tick{Last: p,
 					Present: 1 << uint(PriceLast), TS: int64(1)<<40 + int64(tickIdx),
 					Dims: comboDims(c)})
 				tickIdx++
@@ -278,8 +278,9 @@ func checkEngineMatchesOracle(t *testing.T, s *sweepSchedule, dimmed bool) {
 	}
 	e.Sync()
 	for sym := range s.ticks {
+		sid, _ := e.Symbol(s.alerts[sym][0].Symbol)
 		for i := range s.ticks[sym] {
-			e.Match(&s.ticks[sym][i])
+			e.Match(sid, &s.ticks[sym][i])
 		}
 	}
 	q := e.Triggers()
@@ -373,7 +374,11 @@ func benchSweep(b *testing.B, alerts, fixedFires int, dimmed bool) {
 	// replays symbols w, w+workers, ..., so work is perfectly balanced and
 	// no worker shares a cursor.
 	workers := runtime.GOMAXPROCS(0)
-	run := func(match func(*Tick)) {
+	sids := make([]SymbolID, sweepSymbols) // resolved once, as a feed would
+	for sym := range sids {
+		sids[sym], _ = e.Symbol(s.alerts[sym][0].Symbol)
+	}
+	run := func(match func(SymbolID, *Tick)) {
 		b.ResetTimer()
 		var wg sync.WaitGroup
 		for w := 0; w < workers; w++ {
@@ -383,7 +388,7 @@ func benchSweep(b *testing.B, alerts, fixedFires int, dimmed bool) {
 				for sym := w; sym < sweepSymbols; sym += workers {
 					ticks := s.ticks[sym]
 					for i := range ticks {
-						match(&ticks[i])
+						match(sids[sym], &ticks[i])
 					}
 				}
 			}(w)
@@ -418,7 +423,7 @@ func benchSweep(b *testing.B, alerts, fixedFires int, dimmed bool) {
 		}
 	}()
 
-	run(func(t *Tick) { e.Match(t) })
+	run(e.Match)
 	close(done)
 	<-finished
 

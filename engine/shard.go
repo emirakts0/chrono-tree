@@ -2,7 +2,6 @@ package engine
 
 import (
 	"math"
-	"runtime"
 	"sync/atomic"
 
 	"github.com/tidwall/btype"
@@ -96,8 +95,9 @@ func findBlock(blocks []blockEdges, dims [dimMax]uint16, width uint8) (int, bool
 }
 
 // snapshot is an immutable view of one symbol's alert trees, published via
-// atomic.Pointer. Readers pin/unpin an atomic count; the flusher defers
-// release (btype Release clears table headers in place) until readers drain.
+// atomic.Pointer. Nothing tears a superseded snapshot down: a scan keeps the
+// pointer it loaded and the GC reclaims the snapshot, with the tree nodes
+// only it reaches, once the last such scan returns.
 type snapshot struct {
 	trees [8]btype.Table[entry]
 	// blocks holds one edgeSet per dims block that has entries, sorted by
@@ -106,9 +106,7 @@ type snapshot struct {
 	// which blocks or sets it holds. A plain slice because a symbol carries
 	// few blocks (one when the engine has no dims) and the lookup runs on
 	// every tick.
-	blocks  []blockEdges
-	readers atomic.Int32 // in-flight Match scans; gates release
-	retired atomic.Bool  // set by the flusher before a replacement publishes
+	blocks []blockEdges
 }
 
 func newSnapshot(width uint8) *snapshot {
@@ -120,20 +118,15 @@ func newSnapshot(width uint8) *snapshot {
 	return s
 }
 
-// copy returns a private COW clone, safe to mutate before republishing.
+// copy returns the next snapshot's starting point: it shares every tree
+// header with s, so a tree must be swapped for its btype Copy before the
+// first write (applyBatch does, per tree — a batch rarely touches more than
+// one of the eight). No copy is ever paired with a btype Release: node
+// refcounts only decide "shared, copy before writing", every node a batch
+// touches is shared with the published snapshot anyway, and unreachable
+// nodes are the GC's.
 func (s *snapshot) copy() *snapshot {
-	n := &snapshot{}
-	for i := range s.trees {
-		n.trees[i] = *s.trees[i].Copy()
-	}
-	n.blocks = s.blocks
-	return n
-}
-
-func (s *snapshot) release() {
-	for i := range s.trees {
-		s.trees[i].Release()
-	}
+	return &snapshot{trees: s.trees, blocks: s.blocks}
 }
 
 // edges returns the edge set of the tick's dims block, or nil when no entry
@@ -143,44 +136,6 @@ func (s *snapshot) edges(dims [dimMax]uint16, width uint8) *edgeSet {
 		return s.blocks[i].set
 	}
 	return nil
-}
-
-// pin registers an in-flight scan so release cannot overlap it. The
-// increment-then-recheck pairs with retireRelease's mark-then-check: a
-// reader whose increment the flusher misses is guaranteed to observe retired
-// and back off.
-func (s *snapshot) pin() bool {
-	s.readers.Add(1)
-	if s.retired.Load() {
-		s.readers.Add(-1)
-		return false
-	}
-	return true
-}
-
-func (s *snapshot) unpin() { s.readers.Add(-1) }
-
-// shutdownRelease marks the snapshot retired, spins until every reader has
-// unpinned, then releases the trees. Close's synchronous variant of
-// retireRelease.
-func (s *snapshot) shutdownRelease() {
-	s.retired.Store(true)
-	for s.readers.Load() != 0 {
-		runtime.Gosched()
-	}
-	s.release()
-}
-
-// retireRelease marks the snapshot retired and releases its trees once no
-// reader remains. Returns false when readers are still pinned; the caller
-// parks the snapshot for a later re-check. Flusher-owned.
-func (s *snapshot) retireRelease() bool {
-	s.retired.Store(true)
-	if s.readers.Load() != 0 {
-		return false
-	}
-	s.release()
-	return true
 }
 
 // symbolState publishes snapshots for one symbol.

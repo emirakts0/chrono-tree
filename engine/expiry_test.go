@@ -73,7 +73,7 @@ func TestExpiryDeregOnFire(t *testing.T) {
 	}
 	waitForExpLen(t, e, 1)
 	e.Sync() // insert is published; Match below cannot miss it
-	e.Match(&Tick{Symbol: "FIRE", Last: 200, Present: TickAllPresent(),
+	e.matchName("FIRE", &Tick{Last: 200, Present: TickAllPresent(),
 		TS: time.Now().UnixNano()})
 	if _, ok := e.Triggers().Pop(); !ok {
 		t.Fatal("alert did not fire")
@@ -157,7 +157,7 @@ func TestExpiryDeregOnReplace(t *testing.T) {
 	for x := range e.expiry.All() {
 		got = append(got, x)
 	}
-	if len(got) != 1 || got[0].expires != newExp || got[0].ref.e.id != id {
+	if len(got) != 1 || got[0].expires != newExp || got[0].ref.key().id != id {
 		t.Fatalf("surviving registration = %+v, want exactly the new handout (expires %d)", got, newExp)
 	}
 }
@@ -232,7 +232,7 @@ func TestSweepRemovalRetiresAndRecyclesSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mu.Lock()
-	aIdx := entryIdx(e.refs[id].e)
+	aIdx := entryIdx(e.refs[id].key())
 	e.mu.Unlock()
 	e.Sync()
 
@@ -450,11 +450,11 @@ func TestUpsertAfterSweepExpiryTerminal(t *testing.T) {
 	// Sweep's first half, exactly as sweep performs it: the terminal CAS plus
 	// its mutRemove. The dereg stands in for the flusher's refClean pass that
 	// would ride the removal. None of it is Synced yet.
-	ok := e.slots.casStatusAny(entryIdx(ref.e), entryGen(ref.e), StatusExpired, StatusActive)
+	ok := e.slots.casStatusAny(entryIdx(ref.key()), entryGen(ref.key()), StatusExpired, StatusActive)
 	if !ok {
 		t.Fatal("setup: CAS ACTIVE→EXPIRED failed")
 	}
-	if err := e.submit(mutation{op: mutRemove, sid: ref.sid, e: ref.e}); err != nil {
+	if err := e.submit(mutation{op: mutRemove, sid: ref.sid, e: ref.key()}); err != nil {
 		t.Fatal(err)
 	}
 	e.deregExpiry(ref)
@@ -480,7 +480,7 @@ func TestUpsertAfterSweepExpiryTerminal(t *testing.T) {
 	for x := range e.expiry.All() {
 		got = append(got, x)
 	}
-	if len(got) != 1 || got[0].expires != newExp || got[0].ref == ref || got[0].ref.e.id != id {
+	if len(got) != 1 || got[0].expires != newExp || got[0].ref == ref || got[0].ref.key().id != id {
 		t.Fatalf("surviving registration = %+v, want exactly the new handout (expires %d)", got, newExp)
 	}
 }
@@ -564,7 +564,7 @@ func TestExpiryDeregOnUpsertAfterTerminal(t *testing.T) {
 	}
 	waitForExpLen(t, e, 1)
 	e.Sync() // insert is published; Match below cannot miss it
-	e.Match(&Tick{Symbol: "TERM", Last: 200, Present: TickAllPresent(),
+	e.matchName("TERM", &Tick{Last: 200, Present: TickAllPresent(),
 		TS: time.Now().UnixNano()})
 	if _, ok := e.Triggers().Pop(); !ok {
 		t.Fatal("alert did not fire")
@@ -583,7 +583,7 @@ func TestExpiryDeregOnUpsertAfterTerminal(t *testing.T) {
 	for x := range e.expiry.All() {
 		got = append(got, x)
 	}
-	if len(got) != 1 || got[0].expires != newExp || got[0].ref.e.id != id {
+	if len(got) != 1 || got[0].expires != newExp || got[0].ref.key().id != id {
 		t.Fatalf("surviving registration = %+v, want exactly the new handout (expires %d)", got, newExp)
 	}
 }

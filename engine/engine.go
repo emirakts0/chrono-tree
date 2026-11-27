@@ -82,13 +82,29 @@ type Stats struct {
 	DroppedTriggers uint64
 }
 
-// alertRef locates an alert's index structures for control-plane ops.
+// alertRef locates an alert's tree entry for control-plane ops: the entry's
+// key and deadline, not a second copy of the record (64 bytes, where the
+// record plus its symbol would round up to 80).
 // Immutable after publish: created once at upsert, never field-mutated; the
 // e.refs map slot may be replaced or deleted, but old pointers stay valid —
 // the reaper's expiry table borrows them, so mutation would race sweeps.
 type alertRef struct {
-	sid SymbolID
-	e   entry
+	sid     SymbolID
+	dims    [dimMax]uint16
+	price   Price
+	id      AlertID
+	expires int64
+	meta    uint64 // the entry's meta: slot idx, gen, flags
+}
+
+func newRef(sid SymbolID, en entry) *alertRef {
+	return &alertRef{sid: sid, dims: en.dims, price: en.price, id: en.id, expires: en.expires, meta: en.meta}
+}
+
+// key rebuilds the entry as the trees order it — everything a removal needs.
+// validFrom is not part of the order and stays zero.
+func (r *alertRef) key() entry {
+	return entry{price: r.price, id: r.id, dims: r.dims, expires: r.expires, meta: r.meta}
 }
 
 // mutation is a queued index change, applied by the flusher.
@@ -145,7 +161,6 @@ type Engine struct {
 	expLen    atomic.Int64        // reaper-written gauge of expiry.Len(); race-free test/diag view
 	triggers  *TriggerQueue
 	expiry    btype.Table[expEntry] // owned by the reaper only
-	parked    []*snapshot           // flusher-owned: retired snapshots awaiting reader drain
 	refBuf    []refClean            // flusher-owned: per-batch refs-cleanup scratch
 	firedBuf  []entry               // flusher-owned: one fired span's entries
 	bySym     map[SymbolID]*pending // flusher-owned: per-batch COW state
@@ -195,11 +210,10 @@ func New(cfg Config) *Engine {
 	return e
 }
 
-// Close stops the flusher and reaper and releases all snapshots. Idempotent.
-// It synchronously drains readers of each snapshot (current and parked)
-// before freeing its trees, so it can block as long as a Match scan holds a
-// pin — never call it from a latency-sensitive path. Callers must stop
-// submitting before Close; a residual race window is accepted by design.
+// Close stops the flusher and reaper and drops every snapshot. Idempotent
+// and never waits on Match: a scan still running keeps the snapshot it
+// loaded. Callers must stop submitting before Close; a residual race window
+// is accepted by design.
 func (e *Engine) Close() {
 	if !e.closed.CompareAndSwap(false, true) {
 		return
@@ -209,16 +223,8 @@ func (e *Engine) Close() {
 	e.flushWG.Wait()
 	e.reapWG.Wait()
 	for i := range e.states {
-		if s := e.states[i].snap.Load(); s != nil {
-			s.shutdownRelease()
-			e.states[i].snap.Store(nil)
-		}
+		e.states[i].snap.Store(nil)
 	}
-	// Parked snapshots need the same reader drain before their trees are freed.
-	for _, s := range e.parked {
-		s.shutdownRelease()
-	}
-	e.parked = nil
 }
 
 // Triggers exposes the trigger ring for downstream consumption.

@@ -2,10 +2,10 @@ package engine
 
 import "math"
 
-// Tick is a market tick. Present is a bitmask of PriceType bits for the
-// quote fields the feed carries; absent fields are not evaluated.
+// Tick is a market tick for the symbol passed to Match. Present is a bitmask
+// of PriceType bits for the quote fields the feed carries; absent fields are
+// not evaluated.
 type Tick struct {
-	Symbol  string
 	Bid     Price
 	Ask     Price
 	Mid     Price
@@ -14,6 +14,9 @@ type Tick struct {
 	TS      int64          // unix nanos
 	Dims    [dimMax]uint16 // width real values; trailing slots normalized by Match
 }
+
+// noDims is every tick's dims on an engine without match dims.
+var noDims = Dims()
 
 // TickAllPresent returns a Present mask covering all four price types.
 func TickAllPresent() uint8 { return 1<<priceTypeCount - 1 }
@@ -31,12 +34,17 @@ func priceOf(t *Tick, pt PriceType) Price {
 	}
 }
 
-// Match evaluates a tick against every indexed alert for its symbol.
+// Symbol resolves a symbol to the id Match takes: a feed resolves once and
+// ticks by id, so no tick pays for a string hash. ok is false until the first
+// alert on the symbol is upserted; ids are stable for the engine's life.
+func (e *Engine) Symbol(sym string) (SymbolID, bool) { return e.syms.Get(sym) }
+
+// Match evaluates a tick against every indexed alert of symbol sid.
 // Allocation-free and non-blocking; firing is CAS-gated per alert, tree
 // removal is deferred to the flusher.
-func (e *Engine) Match(t *Tick) {
+func (e *Engine) Match(sid SymbolID, t *Tick) {
 	if e.closed.Load() {
-		return // engine shut down; trees may be released
+		return // engine shut down; snapshots are dropped
 	}
 	if t.Present == 0 {
 		return
@@ -44,33 +52,21 @@ func (e *Engine) Match(t *Tick) {
 	// Trailing dim slots are normalized so zero-value ticks work at any
 	// width; a sentinel inside width is a malformed tick — dropped (Match
 	// cannot return errors).
-	dims, ok := normalizeDims(t.Dims, e.dimWidth)
-	if !ok {
-		return
+	dims := noDims
+	if e.dimWidth != 0 {
+		var ok bool
+		if dims, ok = normalizeDims(t.Dims, e.dimWidth); !ok {
+			return
+		}
 	}
-	sid, ok := e.syms.Get(t.Symbol)
-	if !ok {
-		return
-	}
-	// Defensive: stateFor never interns past MaxSymbols, so an interned sid
-	// is always in range.
+	// A sid never handed out by this engine has no state.
 	if uint64(sid) >= uint64(len(e.states)) {
 		return
 	}
-	st := &e.states[sid]
-	// Pin the snapshot against release; a pin that loses the race with
-	// retirement retries on the fresh snapshot.
-	var snap *snapshot
-	for {
-		snap = st.snap.Load()
-		if snap == nil {
-			return
-		}
-		if snap.pin() {
-			break
-		}
+	snap := e.states[sid].snap.Load()
+	if snap == nil {
+		return
 	}
-	defer snap.unpin()
 	edges := snap.edges(dims, e.dimWidth)
 	if edges == nil {
 		return // no alert on this symbol carries the tick's dims
@@ -79,9 +75,14 @@ func (e *Engine) Match(t *Tick) {
 		if t.Present&(1<<uint(pt)) == 0 {
 			continue
 		}
+		// Most ticks cross neither edge: test here and skip both calls.
 		price := priceOf(t, pt)
-		e.scanGTE(sid, snap, edges, pt, dims, price, t.TS)
-		e.scanLTE(sid, snap, edges, pt, dims, price, t.TS)
+		if price >= Price(edges[treeIndex(pt, DirGTE)].Load()) {
+			e.scanGTE(sid, snap, edges, pt, dims, price, t.TS)
+		}
+		if price <= Price(edges[treeIndex(pt, DirLTE)].Load()) {
+			e.scanLTE(sid, snap, edges, pt, dims, price, t.TS)
+		}
 	}
 }
 

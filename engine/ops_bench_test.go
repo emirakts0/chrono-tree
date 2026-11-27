@@ -145,7 +145,7 @@ func BenchmarkFireRemoval(b *testing.B) {
 		}
 		e.Sync()
 		b.StartTimer()
-		e.Match(&Tick{Symbol: "FIRE", Last: 200, Present: 1 << uint(PriceLast),
+		e.matchName("FIRE", &Tick{Last: 200, Present: 1 << uint(PriceLast),
 			TS: time.Now().UnixNano()})
 		b.StopTimer()
 		e.Sync() // the fired book is unindexed before the next round
@@ -174,4 +174,53 @@ func BenchmarkSyncLatency(b *testing.B) {
 		}
 		e.Sync()
 	}
+}
+
+// idleBook preloads 100k alerts over 500 symbols, none of which a tick at 500
+// crosses: what is left to time is the fixed cost every tick pays before it
+// reaches a tree.
+func idleBook(b *testing.B) (*Engine, []SymbolID, *Tick) {
+	const symbols, perSym = 500, 200
+	e := New(DefaultConfig())
+	sids := make([]SymbolID, symbols)
+	for sym := range sids {
+		name := fmt.Sprintf("S%03d", sym)
+		for i := 0; i < perSym; i++ {
+			a := AlertSpec{ID: mkID(uint32(sym*perSym + i)), Symbol: name, PriceType: PriceLast,
+				Direction: Direction(i & 1), TargetPrice: Price(1000 + i), ValidFrom: 1}
+			if a.Direction == DirLTE {
+				a.TargetPrice = Price(-i)
+			}
+			if err := e.Upsert(a); err != nil {
+				b.Fatal(err)
+			}
+		}
+		sids[sym], _ = e.Symbol(name)
+	}
+	e.Sync()
+	return e, sids, &Tick{Last: 500, Present: 1 << uint(PriceLast), TS: 1 << 40}
+}
+
+// BenchmarkMatchIdle: a tick that crosses nothing, rotating over the symbols.
+func BenchmarkMatchIdle(b *testing.B) {
+	e, sids, tick := idleBook(b)
+	defer e.Close()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e.Match(sids[i%len(sids)], tick)
+	}
+}
+
+// BenchmarkMatchIdleSameSymbol: every goroutine ticks one symbol. ns/op
+// falls with cores only while the read path writes nothing shared.
+func BenchmarkMatchIdleSameSymbol(b *testing.B) {
+	e, sids, tick := idleBook(b)
+	defer e.Close()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		t := *tick
+		for pb.Next() {
+			e.Match(sids[0], &t)
+		}
+	})
 }

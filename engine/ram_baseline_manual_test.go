@@ -104,8 +104,8 @@ func TestRAMBaseline(t *testing.T) {
 	e.mu.Unlock()
 	// e.expiry / e.slots reads below race the reaper; safe only because this
 	// env-gated manual harness (RAM_BASELINE=1) is never run under -race.
-	t.Logf("census: symbols=%d treeEntries=%d refs=%d expiry=%d slotsAllocated=%d parked=%d live=%d",
-		occupied, treeEntries, refsLen, e.expiry.Len(), e.slots.next, len(e.parked), e.Stats().Live)
+	t.Logf("census: symbols=%d treeEntries=%d refs=%d expiry=%d slotsAllocated=%d live=%d",
+		occupied, treeEntries, refsLen, e.expiry.Len(), e.slots.next, e.Stats().Live)
 
 	// Heap profile for inuse_space attribution.
 	profPath := filepath.Join(t.TempDir(), "ram_idle.pb.gz")
@@ -186,8 +186,8 @@ func TestRAMChurn(t *testing.T) {
 	for sym := 400; sym < symbols; sym++ {
 		name := fmt.Sprintf("SYM%03d", sym)
 		ts := time.Now().UnixNano()
-		e.Match(&Tick{Symbol: name, Last: 500, Present: 1 << uint(PriceLast), TS: ts})
-		e.Match(&Tick{Symbol: name, Last: 0, Present: 1 << uint(PriceLast), TS: ts})
+		e.matchName(name, &Tick{Last: 500, Present: 1 << uint(PriceLast), TS: ts})
+		e.matchName(name, &Tick{Last: 0, Present: 1 << uint(PriceLast), TS: ts})
 	}
 	e.Sync()
 	time.Sleep(2 * cfg.ReaperInterval)
@@ -199,16 +199,16 @@ func TestRAMChurn(t *testing.T) {
 	live := e.live
 	liveExpiring := 0
 	for _, ref := range e.refs {
-		if ref.e.expires != 0 {
+		if ref.key().expires != 0 {
 			liveExpiring++
 		}
 	}
 	e.mu.Unlock()
 	t.Logf("idle: HeapAlloc=%d MiB | engine delta=%d MiB (%.1f B/alert) live=%d refs=%d",
 		idle.HeapAlloc>>20, delta>>20, float64(delta)/alerts, live, refsLen)
-	t.Logf("census: expiry=%d liveExpiring=%d ratio=%.2f slotsAllocated=%d parked=%d",
+	t.Logf("census: expiry=%d liveExpiring=%d ratio=%.2f slotsAllocated=%d",
 		e.expiry.Len(), liveExpiring,
-		float64(e.expiry.Len())/float64(liveExpiring), e.slots.next, len(e.parked))
+		float64(e.expiry.Len())/float64(liveExpiring), e.slots.next)
 
 	profPath := filepath.Join(t.TempDir(), "ram_churn.pb.gz")
 	f, err := os.Create(profPath)

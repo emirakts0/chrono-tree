@@ -79,8 +79,8 @@ type refClean struct {
 // pending is one symbol's copy-on-write state while a batch is applied.
 type pending struct {
 	st     *symbolState
-	old    *snapshot
 	next   *snapshot
+	owned  uint8            // bit ti: next.trees[ti] is a private COW copy
 	blocks bool             // next.blocks is a private clone
 	fresh  []*edgeSet       // edge sets created for this batch, not yet published
 	lost   [][dimMax]uint16 // dims blocks that lost entries: edge-set prune candidates
@@ -141,7 +141,7 @@ func (e *Engine) blockEmpty(s *snapshot, dims [dimMax]uint16) bool {
 }
 
 // applyBatch applies ops grouped by symbol so each symbol is copied once,
-// then publishes all snapshots atomically before releasing the old ones.
+// then publishes each symbol's snapshot with one atomic store.
 // It reports whether the mutClose sentinel was in the batch: everything
 // before it has been applied, and the flusher must exit.
 func (e *Engine) applyBatch(batch []mutation) (stop bool) {
@@ -165,13 +165,18 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 		p := bySym[m.sid]
 		if p == nil {
 			st := &e.states[m.sid]
-			old := st.snap.Load()
-			p = &pending{st: st, old: old, next: old.copy()}
+			p = &pending{st: st, next: st.snap.Load().copy()}
 			p.fresh = p.freshBuf[:0]
 			bySym[m.sid] = p
 		}
 		ti := treeIndex(m.e.priceType(), m.e.direction())
 		tree := &p.next.trees[ti]
+		if p.owned&(1<<ti) == 0 {
+			// First write to this tree in the batch: until now next shared
+			// the published header, which only readers may use.
+			*tree = *p.st.snap.Load().trees[ti].Copy()
+			p.owned |= 1 << ti
+		}
 		switch m.op {
 		case mutInsert:
 			tree.Insert(m.e)
@@ -218,7 +223,7 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 	// removed handout is deleted — a same-ID upsert may have replaced it.
 	e.mu.Lock()
 	for _, r := range removals {
-		if ref, ok := e.refs[r.id]; ok && ref.e.meta == r.meta {
+		if ref, ok := e.refs[r.id]; ok && ref.meta == r.meta {
 			delete(e.refs, r.id)
 			e.live--
 			// The removed handout is terminal; drop its expiry
@@ -238,22 +243,9 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 				p.next.blocks = slices.Delete(p.next.blocks, i, i+1)
 			}
 		}
-		p.st.snap.Store(p.next)
-		if !p.old.retireRelease() {
-			e.parked = append(e.parked, p.old)
-		}
+		p.st.snap.Store(p.next) // the old snapshot is the GC's once its scans return
 	}
 	clear(bySym)
-	// Release parked snapshots whose readers have drained.
-	alive := e.parked[:0]
-	for _, s := range e.parked {
-		if s.readers.Load() != 0 {
-			alive = append(alive, s)
-		} else {
-			s.release()
-		}
-	}
-	e.parked = alive
 	for _, d := range syncs {
 		close(d)
 	}
@@ -305,8 +297,8 @@ func (e *Engine) Upsert(a AlertSpec) error {
 		// Gated replace: queue the old entry's removal only if we win the
 		// CAS to CANCELLED. A terminal slot means another path already owns
 		// the removal — a second one would retire the slot twice.
-		if e.slots.casStatusAny(entryIdx(ref.e), entryGen(ref.e), StatusCancelled, StatusActive, StatusPaused) {
-			replace = mutation{op: mutRemove, sid: ref.sid, e: ref.e}
+		if old := ref.key(); e.slots.casStatusAny(entryIdx(old), entryGen(old), StatusCancelled, StatusActive, StatusPaused) {
+			replace = mutation{op: mutRemove, sid: ref.sid, e: old}
 			hasReplace = true
 		}
 		// Either way this goroutine holds the ref, so it owns the expiry
@@ -325,7 +317,7 @@ func (e *Engine) Upsert(a AlertSpec) error {
 		expires:   a.Expires,
 		meta:      makeEntryMeta(idx, gen, makeFlags(a.PriceType, a.Direction)),
 	}
-	ref := &alertRef{sid: sid, e: ent}
+	ref := newRef(sid, ent)
 	// Queue order: removal of the old entry lands before the new insert, and
 	// both land before the ref is published. On a best-effort ErrClosed the
 	// old entry is already terminal and its removal is lost — the Close race
@@ -365,10 +357,10 @@ func (e *Engine) submitExpiry(c expCmd) {
 // deregExpiry queues an exact-key expiry-table delete for a ref being
 // dropped. No-op for never-expiring alerts, which are never registered.
 func (e *Engine) deregExpiry(ref *alertRef) {
-	if ref.e.expires == 0 {
+	if ref.expires == 0 {
 		return
 	}
-	e.pushExp(expCmd{dereg: true, x: expEntry{expires: ref.e.expires, ref: ref}})
+	e.pushExp(expCmd{dereg: true, x: expEntry{expires: ref.expires, ref: ref}})
 }
 
 // pushExp enqueues an expiry command and wakes the reaper with a
@@ -390,11 +382,12 @@ func (e *Engine) removeIfLive(id AlertID, want Status) (mutation, error) {
 	if !ok {
 		return mutation{}, ErrNotFound
 	}
-	if !e.slots.casStatusAny(entryIdx(ref.e), entryGen(ref.e), want, StatusActive, StatusPaused) {
+	k := ref.key()
+	if !e.slots.casStatusAny(entryIdx(k), entryGen(k), want, StatusActive, StatusPaused) {
 		return mutation{}, ErrInvalidTransition
 	}
 	e.deregExpiry(ref)
-	return mutation{op: mutRemove, sid: ref.sid, e: ref.e}, nil
+	return mutation{op: mutRemove, sid: ref.sid, e: k}, nil
 }
 
 // Cancel permanently retires an alert.
@@ -413,8 +406,9 @@ func (e *Engine) Status(id AlertID) (Status, bool) {
 	if !ok {
 		return StatusZero, false
 	}
-	w := e.slots.get(entryIdx(ref.e)).Load()
-	if w>>slotGenShift != entryGen(ref.e) {
+	k := ref.key()
+	w := e.slots.get(entryIdx(k)).Load()
+	if w>>slotGenShift != entryGen(k) {
 		return StatusZero, false // removed and its slot re-handed; the ledger is about to follow
 	}
 	return slotStatus(w), true
@@ -445,10 +439,11 @@ func (e *Engine) SetStatus(id AlertID, target Status) error {
 	if target == StatusActive {
 		from, to = StatusPaused, StatusActive
 	}
-	s := e.slots.get(entryIdx(ref.e))
+	k := ref.key()
+	s := e.slots.get(entryIdx(k))
 	for {
 		w := s.Load()
-		if w>>slotGenShift != entryGen(ref.e) {
+		if w>>slotGenShift != entryGen(k) {
 			return ErrNotFound // removed and its slot re-handed; never touch the new occupant
 		}
 		switch slotStatus(w) {

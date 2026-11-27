@@ -80,7 +80,7 @@ func (e *Engine) drainExp() {
 // by alertRef pointer identity against e.refs, which rules out fired,
 // cancelled, and replaced handouts; the generation-checked slot CAS then
 // decides exactly-once against racing fires and cancels. The removal carries
-// the ref's immutable entry, from which the flusher derives the handout gen
+// the ref's immutable key, from which the flusher derives the handout gen
 // via entryGen.
 func (e *Engine) sweep(now int64) {
 	// Bounds the scratch buffer, not the sweep: a deadline shared by millions
@@ -98,13 +98,13 @@ func (e *Engine) sweep(now int64) {
 		for _, x := range due {
 			e.expiry.Delete(x) // after iteration completes; safe
 			e.mu.Lock()
-			ref, ok := e.refs[x.ref.e.id]
+			ref, ok := e.refs[x.ref.id]
 			e.mu.Unlock()
 			if !ok || ref != x.ref {
 				continue // stale: fired, cancelled, or replaced since registration
 			}
-			if e.slots.casStatusAny(entryIdx(x.ref.e), entryGen(x.ref.e), StatusExpired, StatusActive, StatusPaused) {
-				_ = e.submit(mutation{op: mutRemove, sid: x.ref.sid, e: x.ref.e})
+			if k := x.ref.key(); e.slots.casStatusAny(entryIdx(k), entryGen(k), StatusExpired, StatusActive, StatusPaused) {
+				_ = e.submit(mutation{op: mutRemove, sid: x.ref.sid, e: k})
 			}
 		}
 		if len(due) < maxPerSweep {

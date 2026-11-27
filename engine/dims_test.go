@@ -79,7 +79,7 @@ func TestDimsValidation(t *testing.T) {
 	// trailing-junk alert exactly once. If Upsert stopped at validation and
 	// stored the junk, the alert would be unreachable and never fire.
 	e.Sync()
-	e.Match(&Tick{Symbol: "S", Ask: 150, Present: 1 << uint(PriceAsk),
+	e.matchName("S", &Tick{Ask: 150, Present: 1 << uint(PriceAsk),
 		TS: 1 << 40, Dims: Dims(1, 2)})
 	trs := drainTriggers(e)
 	if len(trs) != 1 || trs[0].ID != mkID(2) {
@@ -95,7 +95,7 @@ func TestDimsValidation(t *testing.T) {
 		t.Fatalf("zero-value Dims: %v", err)
 	}
 	e.Sync()
-	e.Match(&Tick{Symbol: "S", Ask: 150, Present: 1 << uint(PriceAsk),
+	e.matchName("S", &Tick{Ask: 150, Present: 1 << uint(PriceAsk),
 		TS: 1 << 40, Dims: Dims(0, 0)})
 	trs = drainTriggers(e)
 	if len(trs) != 1 || trs[0].ID != mkID(3) {
@@ -143,7 +143,7 @@ func TestDimsMatching(t *testing.T) {
 	e.Sync()
 
 	tick := func(seg, tier uint16, price Price) {
-		e.Match(&Tick{Symbol: "S", Ask: price, Present: 1 << uint(PriceAsk),
+		e.matchName("S", &Tick{Ask: price, Present: 1 << uint(PriceAsk),
 			TS: 1 << 40, Dims: Dims(seg, tier)})
 	}
 	tick(10, 20, 150)
@@ -184,9 +184,10 @@ func TestMatchDimsZeroAllocs(t *testing.T) {
 		}
 	}
 	e.Sync()
-	tick := Tick{Symbol: "S", Ask: 500, Present: 1 << uint(PriceAsk),
+	sid, _ := e.Symbol("S")
+	tick := Tick{Ask: 500, Present: 1 << uint(PriceAsk),
 		TS: 1 << 40, Dims: Dims(1, 2)}
-	if allocs := testing.AllocsPerRun(200, func() { e.Match(&tick) }); allocs != 0 {
+	if allocs := testing.AllocsPerRun(200, func() { e.Match(sid, &tick) }); allocs != 0 {
 		t.Fatalf("Match allocates: %.0f allocs/op, want 0", allocs)
 	}
 }
@@ -207,7 +208,7 @@ func TestDimsMatchingLTE(t *testing.T) {
 	up(1, 21, 700)  // own dim block, above the tick price: must fire
 	up(2, 22, 1000) // larger dim block: Ascend reaches it, guard must stop there
 	e.Sync()
-	e.Match(&Tick{Symbol: "S", Ask: 500, Present: 1 << uint(PriceAsk),
+	e.matchName("S", &Tick{Ask: 500, Present: 1 << uint(PriceAsk),
 		TS: 1 << 40, Dims: Dims(10, 21)})
 	fired := map[AlertID]bool{}
 	for _, tr := range drainTriggers(e) {
@@ -264,15 +265,15 @@ func TestUpsertErrDimsReplaceKeepsLiveHandout(t *testing.T) {
 	if !ok {
 		t.Fatal("rejected replace dropped the live ref")
 	}
-	if ref.e.dims != Dims(1, 2) {
-		t.Fatalf("ref dims = %v, want the live handout's Dims(1, 2)", ref.e.dims)
+	if ref.key().dims != Dims(1, 2) {
+		t.Fatalf("ref dims = %v, want the live handout's Dims(1, 2)", ref.key().dims)
 	}
-	if st := e.slots.status(entryIdx(ref.e)); st != StatusActive {
+	if st := e.slots.status(entryIdx(ref.key())); st != StatusActive {
 		t.Fatalf("slot status = %v, want StatusActive", st)
 	}
 	waitForExpLen(t, e, 1) // the live handout's registration is still there
 
-	e.Match(&Tick{Symbol: "ERR", Ask: 150, Present: 1 << uint(PriceAsk),
+	e.matchName("ERR", &Tick{Ask: 150, Present: 1 << uint(PriceAsk),
 		TS: 1 << 40, Dims: Dims(1, 2)})
 	trs := drainTriggers(e)
 	if len(trs) != 1 || trs[0].ID != x {
@@ -302,7 +303,7 @@ func TestMatchTrailingJunkTickDimsFires(t *testing.T) {
 	e.Sync()
 
 	tick := func(d [dimMax]uint16) {
-		e.Match(&Tick{Symbol: "JUNK", Ask: 150, Present: 1 << uint(PriceAsk),
+		e.matchName("JUNK", &Tick{Ask: 150, Present: 1 << uint(PriceAsk),
 			TS: 1 << 40, Dims: d})
 	}
 	tick([dimMax]uint16{1, 2, 7, 7, 7, 7, 7, 7})
@@ -329,7 +330,7 @@ func TestMatchTrailingJunkTickDimsFires(t *testing.T) {
 			t.Fatal(err)
 		}
 		e0.Sync()
-		e0.Match(&Tick{Symbol: "W0", Ask: 150, Present: 1 << uint(PriceAsk),
+		e0.matchName("W0", &Tick{Ask: 150, Present: 1 << uint(PriceAsk),
 			TS: 1 << 40, Dims: Dims(1, 2, 3, 4, 5, 6, 7, 8)})
 		if trs := drainTriggers(e0); len(trs) != 1 || trs[0].ID != mkID(1) {
 			t.Fatalf("width-0 junk tick: triggers = %+v, want exactly one fire", trs)
@@ -349,7 +350,7 @@ func TestMatchMalformedDimsDropped(t *testing.T) {
 	}
 	e.Sync()
 	// Sentinel inside width: malformed tick, silently dropped — no fire, no panic.
-	e.Match(&Tick{Symbol: "S", Ask: 200, Present: 1 << uint(PriceAsk),
+	e.matchName("S", &Tick{Ask: 200, Present: 1 << uint(PriceAsk),
 		TS: 1 << 40, Dims: [dimMax]uint16{DimSentinel, 9, DimSentinel,
 			DimSentinel, DimSentinel, DimSentinel, DimSentinel, DimSentinel}})
 	for _, tr := range drainTriggers(e) {
@@ -357,7 +358,7 @@ func TestMatchMalformedDimsDropped(t *testing.T) {
 	}
 	// The same alert fires from a well-formed tick, proving the drop was the
 	// dims guard and not a broken tree.
-	e.Match(&Tick{Symbol: "S", Ask: 200, Present: 1 << uint(PriceAsk),
+	e.matchName("S", &Tick{Ask: 200, Present: 1 << uint(PriceAsk),
 		TS: 1 << 40, Dims: Dims(5)})
 	n := 0
 	for range drainTriggers(e) {

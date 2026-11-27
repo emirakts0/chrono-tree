@@ -79,8 +79,8 @@ func TestRAMHold(t *testing.T) {
 	t.Logf("alerts=%d: HeapAlloc=%d MiB RSS=%d MiB (ΔRSS=%d MiB) | engine delta=%d MiB (%.1f B/alert)",
 		alerts, idle.HeapAlloc>>20, rssKB(t)>>10, (rssKB(t)-baseRSS)>>10,
 		delta>>20, float64(delta)/float64(alerts))
-	t.Logf("census: live=%d slots=%d parked=%d symbols=%d",
-		e.Stats().Live, e.slots.next, len(e.parked), e.Stats().Symbols)
+	t.Logf("census: live=%d slots=%d symbols=%d",
+		e.Stats().Live, e.slots.next, e.Stats().Symbols)
 
 	// Heap profile to a stable path for inuse_space attribution.
 	profPath := "/tmp/ram_hold.pb.gz"
@@ -234,7 +234,7 @@ func TestRAMFlow(t *testing.T) {
 					walk[s] = 600_000
 				}
 				ts++
-				e.Match(&Tick{Symbol: names[s], Last: walk[s],
+				e.matchName(names[s], &Tick{Last: walk[s],
 					Present: 1 << uint(PriceLast), TS: ts})
 			}
 			for { // drain triggers

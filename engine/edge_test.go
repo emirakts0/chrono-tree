@@ -14,7 +14,7 @@ import (
 
 // firedIDs runs one Last-price tick and returns the ids it fired, sorted.
 func firedIDs(e *Engine, sym string, last Price, ts int64, dims [dimMax]uint16) []AlertID {
-	e.Match(&Tick{Symbol: sym, Last: last, Present: 1 << uint(PriceLast), TS: ts, Dims: dims})
+	e.matchName(sym, &Tick{Last: last, Present: 1 << uint(PriceLast), TS: ts, Dims: dims})
 	e.Sync()
 	var ids []AlertID
 	for _, tr := range drainTriggers(e) {
@@ -216,7 +216,7 @@ func edgeNeverHidesLiveTargets(t *testing.T, width int) {
 			price := Price(500)
 			for i := 0; !stop.Load(); i++ {
 				price = min(max(price+Price(rng.Intn(41)-20), 1), 999)
-				e.Match(&Tick{Symbol: "HOT", Last: price, Present: 1 << uint(PriceLast),
+				e.matchName("HOT", &Tick{Last: price, Present: 1 << uint(PriceLast),
 					TS: 100, Dims: blockDims(i)})
 			}
 		}(p)
@@ -248,7 +248,7 @@ func edgeNeverHidesLiveTargets(t *testing.T, width int) {
 	// Cross everything in every block, both directions.
 	for b := 0; b < 3; b++ {
 		for _, last := range []Price{math.MaxInt64, math.MinInt64} {
-			e.Match(&Tick{Symbol: "HOT", Last: last, Present: 1 << uint(PriceLast),
+			e.matchName("HOT", &Tick{Last: last, Present: 1 << uint(PriceLast),
 				TS: 100, Dims: blockDims(b)})
 		}
 	}
@@ -295,8 +295,8 @@ func TestStaleRefCannotTouchRecycledOccupant(t *testing.T) {
 	occupant := e.refs[AlertID{2}]
 	e.refs[AlertID{1}] = stale // the window, held open
 	e.mu.Unlock()
-	if entryIdx(occupant.e) != entryIdx(stale.e) {
-		t.Fatalf("setup failed: occupant on slot %d, wanted recycled %d", entryIdx(occupant.e), entryIdx(stale.e))
+	if entryIdx(occupant.key()) != entryIdx(stale.key()) {
+		t.Fatalf("setup failed: occupant on slot %d, wanted recycled %d", entryIdx(occupant.key()), entryIdx(stale.key()))
 	}
 
 	if err := e.SetStatus(AlertID{1}, StatusPaused); err != ErrNotFound {
@@ -308,7 +308,7 @@ func TestStaleRefCannotTouchRecycledOccupant(t *testing.T) {
 	if st, ok := e.Status(AlertID{1}); ok {
 		t.Fatalf("Status through stale ref = %v, want not found", st)
 	}
-	if e.slots.casStatusAny(entryIdx(stale.e), entryGen(stale.e), StatusExpired, StatusActive, StatusPaused) {
+	if e.slots.casStatusAny(entryIdx(stale.key()), entryGen(stale.key()), StatusExpired, StatusActive, StatusPaused) {
 		t.Fatal("stale-gen CAS transitioned the new occupant")
 	}
 	if st, ok := e.Status(AlertID{2}); !ok || st != StatusActive {

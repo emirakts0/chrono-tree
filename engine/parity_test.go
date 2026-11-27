@@ -37,10 +37,10 @@ func TestOracleStringPriceParity(t *testing.T) {
 		})
 	}
 	ticks := make([]Tick, 150)
+	tickSyms := make([]string, len(ticks))
 	for k := range ticks {
-		ticks[k] = Tick{
-			Symbol:  fmt.Sprintf("P%d", rng.Intn(8)),
-			Bid:     Price(rng.Intn(2000)),
+		tickSyms[k] = fmt.Sprintf("P%d", rng.Intn(8))
+		ticks[k] = Tick{Bid: Price(rng.Intn(2000)),
 			Ask:     Price(rng.Intn(2000)),
 			Mid:     Price(rng.Intn(2000)),
 			Last:    Price(rng.Intn(2000)),
@@ -87,7 +87,7 @@ func TestOracleStringPriceParity(t *testing.T) {
 			}
 		}
 		for k := range ct {
-			e.Match(&ct[k])
+			e.matchName(tickSyms[k], &ct[k])
 		}
 		got := map[AlertID]Price{}
 		for _, tr := range drainTriggers(e) {

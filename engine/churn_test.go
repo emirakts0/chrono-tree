@@ -77,9 +77,9 @@ func TestChurnInvariants(t *testing.T) {
 				}
 			}
 		}
-		e.Match(&Tick{Symbol: sym, Last: 140, Present: 1 << uint(PriceLast),
+		e.matchName(sym, &Tick{Last: 140, Present: 1 << uint(PriceLast),
 			TS: time.Now().UnixNano()})
-		e.Match(&Tick{Symbol: sym, Last: 60, Present: 1 << uint(PriceLast),
+		e.matchName(sym, &Tick{Last: 60, Present: 1 << uint(PriceLast),
 			TS: time.Now().UnixNano()})
 	}
 
@@ -91,7 +91,7 @@ func TestChurnInvariants(t *testing.T) {
 	e.Sync()
 
 	// Census 1+2: trees hold only live-status entries; per-symbol counts
-	// match refs and live. Safe unpinned: post-Sync quiescence means no
+	// match refs and live. Safe: post-Sync quiescence means no
 	// publishes can occur, so the snapshot reads are race-free by
 	// construction.
 	e.mu.Lock()
@@ -118,8 +118,8 @@ func TestChurnInvariants(t *testing.T) {
 				if !ok {
 					t.Fatalf("tree entry %x missing from refs", en.id)
 				}
-				if entryIdx(r.e) != entryIdx(en) {
-					t.Fatalf("refs/tree idx disagree for %x: %d vs %d", en.id, entryIdx(r.e), entryIdx(en))
+				if entryIdx(r.key()) != entryIdx(en) {
+					t.Fatalf("refs/tree idx disagree for %x: %d vs %d", en.id, entryIdx(r.key()), entryIdx(en))
 				}
 			}
 		}
@@ -150,17 +150,17 @@ func TestChurnInvariants(t *testing.T) {
 	}
 	liveExpiring := 0
 	for _, r := range refsSnapshot {
-		if r.e.expires == 0 {
+		if r.key().expires == 0 {
 			continue
 		}
 		liveExpiring++
 		if regs[r] != 1 {
-			t.Fatalf("live expiring %x has %d registrations, want 1", r.e.id, regs[r])
+			t.Fatalf("live expiring %x has %d registrations, want 1", r.key().id, regs[r])
 		}
 	}
 	for r, n := range regs {
 		if n != 1 {
-			t.Fatalf("ref %x has %d registrations, want 1", r.e.id, n)
+			t.Fatalf("ref %x has %d registrations, want 1", r.key().id, n)
 		}
 	}
 	t.Logf("census: live=%d liveExpiring=%d regs=%d", live, liveExpiring, len(regs))

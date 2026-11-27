@@ -22,6 +22,14 @@ func TestEntrySize(t *testing.T) {
 	}
 }
 
+// TestAlertRefSize pins the ledger record at the 64-byte size class: one more
+// field and every alert pays for an 80-byte object.
+func TestAlertRefSize(t *testing.T) {
+	if got := unsafe.Sizeof(alertRef{}); got != 64 {
+		t.Fatalf("sizeof(alertRef)=%d, want 64", got)
+	}
+}
+
 func TestEntryMetaPackUnpack(t *testing.T) {
 	idx, gen, flags := uint32(0xdeadbeef), uint32(0x7f_ff_ff), uint8(0xa5)
 	en := entry{meta: makeEntryMeta(idx, gen, flags)}
@@ -386,9 +394,6 @@ func TestInterner(t *testing.T) {
 	if got, ok := in.Get("USDTRY"); !ok || got != a {
 		t.Fatal("Get after intern failed")
 	}
-	if in.Name(a) != "USDTRY" || in.Name(b) != "EURTRY" {
-		t.Fatal("Name round trip broken")
-	}
 	if in.Len() != 2 {
 		t.Fatalf("Len = %d, want 2", in.Len())
 	}
@@ -433,16 +438,6 @@ func TestInternerConcurrentIntern(t *testing.T) {
 	}
 }
 
-// TestInternerNameUnknown pins the forgiving Name contract: an id that was
-// never assigned returns "" instead of panicking.
-func TestInternerNameUnknown(t *testing.T) {
-	in := NewInterner()
-	in.Intern("USDTRY")
-	if got := in.Name(SymbolID(42)); got != "" {
-		t.Fatalf("Name(unknown) = %q, want empty", got)
-	}
-}
-
 func TestTreeIndexDistinct(t *testing.T) {
 	seen := map[int]bool{}
 	for pt := PriceType(0); pt < priceTypeCount; pt++ {
@@ -467,12 +462,11 @@ func TestSnapshotCopyIsolation(t *testing.T) {
 	ti := treeIndex(PriceBid, DirGTE)
 	s.trees[ti].Insert(entry{price: 425, id: AlertID{1}, meta: makeEntryMeta(1, 0, makeFlags(PriceBid, DirGTE))})
 	cp := s.copy()
+	cp.trees[ti] = *s.trees[ti].Copy() // the contract: own a tree before writing it
 	cp.trees[ti].Insert(entry{price: 100, id: AlertID{2}, meta: makeEntryMeta(2, 0, makeFlags(PriceBid, DirGTE))})
 	if s.trees[ti].Len() != 1 || cp.trees[ti].Len() != 2 {
 		t.Fatalf("COW isolation broken: orig=%d copy=%d, want 1 and 2", s.trees[ti].Len(), cp.trees[ti].Len())
 	}
-	s.release()
-	cp.release()
 }
 
 func TestEngineNewClose(t *testing.T) {
@@ -505,7 +499,7 @@ func TestFlusherAppliesMutations(t *testing.T) {
 	e.slots.setStatus(idx, StatusActive)
 	// Publish the ref so the cleanup pass below has something real to clean.
 	e.mu.Lock()
-	e.refs[ent.id] = &alertRef{sid: sid, e: ent}
+	e.refs[ent.id] = newRef(sid, ent)
 	e.live++
 	e.mu.Unlock()
 
@@ -695,7 +689,7 @@ func TestStressConcurrentMixedOps(t *testing.T) {
 					}
 				}
 				e.Sync()
-				e.Match(&Tick{Symbol: sym, Last: 200,
+				e.matchName(sym, &Tick{Last: 200,
 					Present: 1 << uint(PriceLast), TS: 1 << 40})
 				e.Sync()
 			}
@@ -737,9 +731,9 @@ func TestSyncBarrier(t *testing.T) {
 		idx, gen := e.slots.alloc()
 		e.slots.setStatus(idx, StatusActive)
 		e.mu.Lock()
-		e.refs[AlertID{byte(i + 1)}] = &alertRef{sid: sid, e: entry{
+		e.refs[AlertID{byte(i + 1)}] = newRef(sid, entry{
 			price: Price(i), id: AlertID{byte(i + 1)},
-			meta: makeEntryMeta(idx, gen, makeFlags(PriceLast, DirLTE))}}
+			meta: makeEntryMeta(idx, gen, makeFlags(PriceLast, DirLTE))})
 		e.live++
 		e.mu.Unlock()
 		e.submit(mutation{op: mutInsert, sid: sid,
@@ -901,9 +895,9 @@ func TestStatusGetter(t *testing.T) {
 	// The slot word stays TRIGGERED from the fire CAS until re-handout, so
 	// the flusher's timing cannot race the assertion (a ledger read could).
 	e.mu.Lock()
-	firedIdx := entryIdx(e.refs[AlertID{1}].e)
+	firedIdx := entryIdx(e.refs[AlertID{1}].key())
 	e.mu.Unlock()
-	e.Match(&Tick{Symbol: "USDTRY", Bid: 430, Present: TickAllPresent(), TS: 100})
+	e.matchName("USDTRY", &Tick{Bid: 430, Present: TickAllPresent(), TS: 100})
 	drainTriggers(e)
 	if s := e.slots.status(firedIdx); s != StatusTriggered {
 		t.Fatalf("fired slot status = %v, want StatusTriggered", s)
@@ -976,7 +970,7 @@ func TestStatusAndStatsConcurrent(t *testing.T) {
 					}
 				}
 				e.Sync()
-				e.Match(&Tick{Symbol: sym, Last: 200, Present: 1 << uint(PriceLast), TS: 1 << 40})
+				e.matchName(sym, &Tick{Last: 200, Present: 1 << uint(PriceLast), TS: 1 << 40})
 				e.Sync()
 			}
 		}(w)
@@ -1219,7 +1213,7 @@ func TestUpsertCancelRaceNoZombie(t *testing.T) {
 		}
 	}
 	live := e.Stats().Live
-	e.Match(&Tick{Symbol: "USDTRY", Bid: 431, Present: 1 << uint(PriceBid), TS: 1 << 40})
+	e.matchName("USDTRY", &Tick{Bid: 431, Present: 1 << uint(PriceBid), TS: 1 << 40})
 	e.Sync()
 	if got := len(drainTriggers(e)); uint64(got) != live {
 		t.Fatalf("triggers=%d, want %d (one per live alert, none for zombies)", got, live)
@@ -1244,9 +1238,9 @@ func TestMatchGTEFiresOnce(t *testing.T) {
 	defer e.Close()
 	e.Upsert(testSpec(1, "USDTRY", PriceBid, DirGTE, 425))
 	e.Sync()
-	tick := Tick{Symbol: "USDTRY", Bid: 430, Present: TickAllPresent(), TS: 100}
-	e.Match(&tick)
-	e.Match(&tick) // duplicate delivery of the same tick must not re-fire
+	tick := Tick{Bid: 430, Present: TickAllPresent(), TS: 100}
+	e.matchName("USDTRY", &tick)
+	e.matchName("USDTRY", &tick) // duplicate delivery of the same tick must not re-fire
 	got := drainTriggers(e)
 	if len(got) != 1 || got[0].ID != (AlertID{1}) || got[0].Price != 430 {
 		t.Fatalf("triggers=%+v, want one fire of alert 1 at 430", got)
@@ -1265,7 +1259,7 @@ func TestMatchLTEAndBoundary(t *testing.T) {
 	// LTE at exactly the market price must fire (<=).
 	e.Upsert(testSpec(2, "USDTRY", PriceAsk, DirLTE, 500))
 	e.Sync()
-	e.Match(&Tick{Symbol: "USDTRY", Ask: 500, Present: TickAllPresent(), TS: 100})
+	e.matchName("USDTRY", &Tick{Ask: 500, Present: TickAllPresent(), TS: 100})
 	got := drainTriggers(e)
 	if len(got) != 1 || got[0].ID != (AlertID{2}) {
 		t.Fatalf("triggers=%+v, want one fire of alert 2", got)
@@ -1288,16 +1282,16 @@ func TestMatchSkips(t *testing.T) {
 	// Wrong price type: alert on BID, tick carries only ASK.
 	e.Upsert(testSpec(4, "USDTRY", PriceBid, DirGTE, 425))
 	e.Sync()
-	e.Match(&Tick{Symbol: "USDTRY", Ask: 1000, Present: 1 << uint(PriceAsk), TS: 100})
+	e.matchName("USDTRY", &Tick{Ask: 1000, Present: 1 << uint(PriceAsk), TS: 100})
 	if got := drainTriggers(e); len(got) != 0 {
 		t.Fatalf("skips failed, triggers=%+v", got)
 	}
 	// Unknown symbol: no-op.
-	e.Match(&Tick{Symbol: "NOPE", Bid: 1000, Present: TickAllPresent(), TS: 100})
+	e.matchName("NOPE", &Tick{Bid: 1000, Present: TickAllPresent(), TS: 100})
 	// Not triggered by later valid tick for alert 1 (still paused) — sanity.
 	// Alert 4 is an active BID alert and legitimately fires on this tick;
 	// only alerts 1–3 (paused / not yet valid / expired) must stay silent.
-	e.Match(&Tick{Symbol: "USDTRY", Bid: 1000, Present: 1 << uint(PriceBid), TS: 100})
+	e.matchName("USDTRY", &Tick{Bid: 1000, Present: 1 << uint(PriceBid), TS: 100})
 	for _, tr := range drainTriggers(e) {
 		if tr.ID == (AlertID{1}) || tr.ID == (AlertID{2}) || tr.ID == (AlertID{3}) {
 			t.Fatalf("skip guard fired: %+v", tr)
@@ -1314,11 +1308,53 @@ func TestMatchZeroAllocs(t *testing.T) {
 			Direction(i%2), Price(i)*10))
 	}
 	e.Sync()
-	tick := Tick{Symbol: "S3", Bid: 1e9, Ask: 1e9, Mid: 1e9, Last: 1e9,
+	sid, _ := e.Symbol("S3")
+	tick := Tick{Bid: 1e9, Ask: 1e9, Mid: 1e9, Last: 1e9,
 		Present: TickAllPresent(), TS: 1 << 40}
-	allocs := testing.AllocsPerRun(200, func() { e.Match(&tick) })
+	allocs := testing.AllocsPerRun(200, func() { e.Match(sid, &tick) })
 	if allocs != 0 {
 		t.Fatalf("Match allocates: %.0f allocs/op, want 0", allocs)
+	}
+}
+
+// matchName ticks a symbol by name, resolving it per call the way a feed
+// resolves it once.
+func (e *Engine) matchName(sym string, t *Tick) {
+	if sid, ok := e.Symbol(sym); ok {
+		e.Match(sid, t)
+	}
+}
+
+// TestMatchSymbolResolution pins the tick's addressing: Symbol reports a
+// symbol only once an alert interned it, and an id this engine never handed
+// out is a no-op.
+func TestMatchSymbolResolution(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cfg := DefaultConfig()
+	cfg.MaxSymbols = 4
+	e := New(cfg)
+	defer e.Close()
+	if _, ok := e.Symbol("USDTRY"); ok {
+		t.Fatal("Symbol resolved a symbol no alert has interned")
+	}
+	if err := e.Upsert(testSpec(1, "USDTRY", PriceBid, DirGTE, 425)); err != nil {
+		t.Fatal(err)
+	}
+	e.Sync()
+	sid, ok := e.Symbol("USDTRY")
+	if !ok {
+		t.Fatal("Symbol did not resolve an interned symbol")
+	}
+	tick := Tick{Bid: 425, Present: 1 << uint(PriceBid), TS: 100}
+	for _, bad := range []SymbolID{sid + 1, 4, 1 << 31} { // unassigned, past MaxSymbols
+		e.Match(bad, &tick)
+	}
+	if got := drainTriggers(e); len(got) != 0 {
+		t.Fatalf("foreign symbol ids fired %+v, want nothing", got)
+	}
+	e.Match(sid, &tick)
+	if got := drainTriggers(e); len(got) != 1 || got[0].ID != (AlertID{1}) {
+		t.Fatalf("Match triggers=%+v, want exactly alert 1", got)
 	}
 }
 
@@ -1404,7 +1440,7 @@ func TestStaleExpiryDoesNotKillReusedSlot(t *testing.T) {
 		Direction: DirGTE, TargetPrice: 425, ValidFrom: 1, Expires: expiry,
 	})
 	e.mu.Lock()
-	aIdx := entryIdx(e.refs[AlertID{1}].e)
+	aIdx := entryIdx(e.refs[AlertID{1}].key())
 	e.mu.Unlock()
 	if err := e.Cancel(AlertID{1}); err != nil {
 		t.Fatal(err)
@@ -1419,7 +1455,7 @@ func TestStaleExpiryDoesNotKillReusedSlot(t *testing.T) {
 	}
 	e.Sync()
 	e.mu.Lock()
-	bIdx := entryIdx(e.refs[AlertID{2}].e)
+	bIdx := entryIdx(e.refs[AlertID{2}].key())
 	e.mu.Unlock()
 	if aIdx != bIdx {
 		t.Fatalf("test setup failed: B got slot %d, wanted recycled %d", bIdx, aIdx)
@@ -1431,7 +1467,7 @@ func TestStaleExpiryDoesNotKillReusedSlot(t *testing.T) {
 	if s := e.slots.status(bIdx); s != StatusActive {
 		t.Fatalf("B's slot status = %v, want StatusActive (stale expiry killed it)", s)
 	}
-	e.Match(&Tick{Symbol: "EURTRY", Ask: 490, Present: 1 << uint(PriceAsk), TS: time.Now().UnixNano()})
+	e.matchName("EURTRY", &Tick{Ask: 490, Present: 1 << uint(PriceAsk), TS: time.Now().UnixNano()})
 	fired := false
 	for _, tr := range drainTriggers(e) {
 		if tr.ID == (AlertID{2}) {
@@ -1494,9 +1530,9 @@ func TestDuplicateRemovalDoesNotAliasSlots(t *testing.T) {
 	}
 	e2.Sync()
 	e2.mu.Lock()
-	oldIdx := entryIdx(e2.refs[AlertID{1}].e)
+	oldIdx := entryIdx(e2.refs[AlertID{1}].key())
 	e2.mu.Unlock()
-	e2.Match(&Tick{Symbol: "USDTRY", Bid: 430, Present: TickAllPresent(), TS: 100})
+	e2.matchName("USDTRY", &Tick{Bid: 430, Present: TickAllPresent(), TS: 100})
 	if got := drainTriggers(e2); len(got) != 1 || got[0].ID != (AlertID{1}) {
 		t.Fatalf("triggers=%+v, want one fire of alert 1", got)
 	}
@@ -1556,7 +1592,7 @@ func TestSameKeyUpsertRacingFireRemoval(t *testing.T) {
 	ref := e.refs[AlertID{1}]
 	e.mu.Unlock()
 	sid := ref.sid
-	oldEnt := ref.e
+	oldEnt := ref.key()
 
 	// Fire's first half: CAS ACTIVE→TRIGGERED (exactly what fire does), then
 	// "pause" before enqueuing the deferred removal. This reproduces the
@@ -1587,7 +1623,7 @@ func TestSameKeyUpsertRacingFireRemoval(t *testing.T) {
 		t.Fatalf("tree Len=%d, want 1 (replacement must be indexed)", n)
 	}
 	// And it must fire on a crossing tick.
-	e.Match(&Tick{Symbol: "USDTRY", Bid: 430, Present: 1 << uint(PriceBid), TS: 2})
+	e.matchName("USDTRY", &Tick{Bid: 430, Present: 1 << uint(PriceBid), TS: 2})
 	for _, tr := range drainTriggers(e) {
 		if tr.ID == (AlertID{1}) {
 			return
@@ -1616,7 +1652,7 @@ func TestMatchOverLimitSymbolNoPanic(t *testing.T) {
 	}
 	// "CX" was never interned: ticks for it must be silent no-ops.
 	for i := 0; i < 3; i++ {
-		e.Match(&Tick{Symbol: "CX", Bid: 1, Ask: 1, Mid: 1, Last: 1,
+		e.matchName("CX", &Tick{Bid: 1, Ask: 1, Mid: 1, Last: 1,
 			Present: TickAllPresent(), TS: 100})
 	}
 	if got := drainTriggers(e); len(got) != 0 {
@@ -1624,36 +1660,39 @@ func TestMatchOverLimitSymbolNoPanic(t *testing.T) {
 	}
 }
 
-// TestCloseWaitsForReaders pins the Close enforcement: trees must not be
-// released while a reader still holds a pin, and Close must complete once
-// the reader drains.
-func TestCloseWaitsForReaders(t *testing.T) {
+// TestSupersededSnapshotStaysScannable pins what replaced reader pinning: a
+// scan keeps the snapshot pointer it loaded, and neither a republish nor
+// Close tears that snapshot's trees down under it.
+func TestSupersededSnapshotStaysScannable(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	e := New(DefaultConfig())
-	sid, err := e.stateFor("USDTRY")
-	if err != nil {
+	if err := e.Upsert(testSpec(1, "USDTRY", PriceBid, DirGTE, 425)); err != nil {
 		t.Fatal(err)
 	}
-	snap := e.states[sid].snap.Load()
-	if !snap.pin() {
-		t.Fatal("pin failed on a live snapshot")
+	e.Sync()
+	sid, _ := e.syms.Get("USDTRY")
+	old := e.states[sid].snap.Load() // what an in-flight scan holds
+	ti := treeIndex(PriceBid, DirGTE)
+	if err := e.Cancel(AlertID{1}); err != nil {
+		t.Fatal(err)
 	}
-	closed := make(chan struct{})
-	go func() {
-		e.Close()
-		close(closed)
-	}()
-	select {
-	case <-closed:
-		snap.unpin()
-		t.Fatal("Close returned while a reader held the snapshot")
-	case <-time.After(50 * time.Millisecond):
+	e.Sync()
+	if got := e.states[sid].snap.Load().trees[ti].Len(); got != 0 {
+		t.Fatalf("current snapshot tree Len=%d, want 0 after cancel", got)
 	}
-	snap.unpin()
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close did not complete after readers drained")
+	if got := old.trees[ti].Len(); got != 1 {
+		t.Fatalf("superseded snapshot tree Len=%d, want 1 (pre-cancel)", got)
+	}
+	e.Close() // returns without waiting on the reader
+	n := 0
+	for en := range old.trees[ti].Descend(entryKeyMax(Dims(), 1e9)) {
+		if en.id != (AlertID{1}) {
+			t.Fatalf("superseded snapshot yielded %v, want alert 1", en.id)
+		}
+		n++
+	}
+	if n != 1 {
+		t.Fatalf("superseded snapshot yielded %d entries after Close, want 1", n)
 	}
 }
 
@@ -1686,10 +1725,10 @@ func TestNeverExpiringNotRegistered(t *testing.T) {
 	e.Close() // quiesces the table; safe to inspect
 	n := 0
 	for x := range e.expiry.All() {
-		if x.ref.e.id == (AlertID{1}) {
+		if x.ref.key().id == (AlertID{1}) {
 			t.Fatal("never-expiring alert registered in the expiry table")
 		}
-		if x.ref.e.id == (AlertID{2}) {
+		if x.ref.key().id == (AlertID{2}) {
 			n++
 		}
 	}
@@ -1733,8 +1772,8 @@ func TestSnapshotPerTreeCOW(t *testing.T) {
 	// tree scannable; this tick's Present mask carries only PriceLast, so
 	// Match never evaluates PriceBid — the pin covers republish plus the
 	// fired-path on the touched tree.
-	tick := Tick{Symbol: "S", Last: 150, Present: 1 << uint(PriceLast), TS: 2}
-	e.Match(&tick)
+	tick := Tick{Last: 150, Present: 1 << uint(PriceLast), TS: 2}
+	e.matchName("S", &tick)
 	n := 0
 	for {
 		if _, ok := e.Triggers().Pop(); !ok {
@@ -1767,7 +1806,7 @@ func TestSweepSkipsStaleEntryOnRecycledSlot(t *testing.T) {
 	}
 	e.Sync()
 	e.mu.Lock()
-	aIdx := entryIdx(e.refs[AlertID{1}].e)
+	aIdx := entryIdx(e.refs[AlertID{1}].key())
 	e.mu.Unlock()
 	if err := e.Cancel(AlertID{1}); err != nil {
 		t.Fatal(err)
@@ -1794,7 +1833,7 @@ func TestSweepSkipsStaleEntryOnRecycledSlot(t *testing.T) {
 	}
 	e.Sync()
 	e.mu.Lock()
-	bIdx := entryIdx(e.refs[AlertID{2}].e)
+	bIdx := entryIdx(e.refs[AlertID{2}].key())
 	e.mu.Unlock()
 	if bIdx != aIdx {
 		t.Fatalf("setup failed: B got slot %d, wanted recycled %d", bIdx, aIdx)
@@ -1806,7 +1845,7 @@ func TestSweepSkipsStaleEntryOnRecycledSlot(t *testing.T) {
 	}
 	e.Close() // quiesce; the table is safe to inspect
 	for x := range e.expiry.All() {
-		if x.ref.e.id == (AlertID{1}) {
+		if x.ref.key().id == (AlertID{1}) {
 			t.Fatal("stale registration lingered past its deadline")
 		}
 	}
@@ -1843,16 +1882,16 @@ func TestSweepSkipsReplacedHandout(t *testing.T) {
 	if !ok {
 		t.Fatal("replacement removed from refs")
 	}
-	if st := e.slots.status(entryIdx(ref.e)); st != StatusActive {
+	if st := e.slots.status(entryIdx(ref.key())); st != StatusActive {
 		t.Fatalf("replacement status = %v, want Active — old handout's registration expired it", st)
 	}
-	if ref.e.price != 150 {
-		t.Fatalf("refs points at price %d, want the replacement's 150", ref.e.price)
+	if ref.key().price != 150 {
+		t.Fatalf("refs points at price %d, want the replacement's 150", ref.key().price)
 	}
 	e.Close()
 	regs := 0
 	for x := range e.expiry.All() {
-		if x.ref.e.id == (AlertID{7}) {
+		if x.ref.key().id == (AlertID{7}) {
 			regs++
 			if x.ref != ref {
 				t.Fatal("old handout's registration lingered past its deadline")
@@ -1943,7 +1982,7 @@ func TestFireDoesNotAdoptRecycledSlotOccupant(t *testing.T) {
 	e.mu.Lock()
 	oldRef := e.refs[AlertID{1}]
 	e.mu.Unlock()
-	oldEnt := oldRef.e
+	oldEnt := oldRef.key()
 	aIdx := entryIdx(oldEnt)
 	gen1 := e.slots.gen(aIdx)
 	if err := e.Cancel(AlertID{1}); err != nil {
@@ -1969,7 +2008,7 @@ func TestFireDoesNotAdoptRecycledSlotOccupant(t *testing.T) {
 	}
 	e.Sync()
 	e.mu.Lock()
-	bIdx := entryIdx(e.refs[AlertID{2}].e)
+	bIdx := entryIdx(e.refs[AlertID{2}].key())
 	e.mu.Unlock()
 	if bIdx != aIdx {
 		t.Fatalf("setup failed: B got slot %d, wanted recycled %d", bIdx, aIdx)
@@ -1995,7 +2034,7 @@ func TestFireDoesNotAdoptRecycledSlotOccupant(t *testing.T) {
 		}
 	}
 	// B must still fire on a later crossing tick.
-	e.Match(&Tick{Symbol: "S", Bid: 10000, Present: 1 << uint(PriceBid), TS: 1 << 41})
+	e.matchName("S", &Tick{Bid: 10000, Present: 1 << uint(PriceBid), TS: 1 << 41})
 	fired := false
 	for _, tr := range drainTriggers(e) {
 		if tr.ID == (AlertID{2}) {
@@ -2034,12 +2073,12 @@ func TestMatchGTEBoundaryAllOnesID(t *testing.T) {
 	}
 	e.Sync()
 	e.mu.Lock()
-	onesIdx := entryIdx(e.refs[maxAlertID].e)
+	onesIdx := entryIdx(e.refs[maxAlertID].key())
 	e.mu.Unlock()
 	if onesIdx == 0 {
 		t.Fatal("setup failed: all-ones alert landed on slot 0; warm-up alert did not consume it")
 	}
-	e.Match(&Tick{Symbol: "S", Bid: 425, Present: TickAllPresent(), TS: 100})
+	e.matchName("S", &Tick{Bid: 425, Present: TickAllPresent(), TS: 100})
 	got := drainTriggers(e)
 	if len(got) != 1 || got[0].ID != maxAlertID {
 		t.Fatalf("all-ones-ID alert at the boundary: triggers=%+v, want exactly one fire", got)
@@ -2049,18 +2088,16 @@ func TestMatchGTEBoundaryAllOnesID(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Sync()
-	e.Match(&Tick{Symbol: "CTRL", Bid: 425, Present: TickAllPresent(), TS: 100})
+	e.matchName("CTRL", &Tick{Bid: 425, Present: TickAllPresent(), TS: 100})
 	got = drainTriggers(e)
 	if len(got) != 1 || got[0].ID != (AlertID{1}) {
 		t.Fatalf("control alert at the boundary: triggers=%+v, want exactly one fire", got)
 	}
 }
 
-// TestMatchRacingClose runs Match's actual load→pin→scan→unpin guard sequence
-// (including firing and mutRemove enqueues) against a concurrent Close.
-// TestCloseWaitsForReaders pins the pin/unpin drain with manual calls; this
-// pins the real hot path: no panic (use-after-release of tree memory, nil
-// deref in the snap retry loop) and Close returning promptly.
+// TestMatchRacingClose runs Match's real hot path (including firing and
+// mutRemove enqueues) against a concurrent Close: no panic (nil deref on a
+// dropped snapshot) and Close returning promptly.
 func TestMatchRacingClose(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	e := New(DefaultConfig())
@@ -2076,7 +2113,8 @@ func TestMatchRacingClose(t *testing.T) {
 	stop := make(chan struct{})
 	panicMsg := make(chan string, 4)
 	var wg sync.WaitGroup
-	tick := Tick{Symbol: "S", Bid: 1e9, Ask: 1e9, Mid: 1e9, Last: 1e9,
+	sid, _ := e.Symbol("S")
+	tick := Tick{Bid: 1e9, Ask: 1e9, Mid: 1e9, Last: 1e9,
 		Present: TickAllPresent(), TS: 1 << 40}
 	for g := 0; g < 4; g++ {
 		wg.Add(1)
@@ -2096,7 +2134,7 @@ func TestMatchRacingClose(t *testing.T) {
 					return
 				default:
 				}
-				e.Match(&tick)
+				e.Match(sid, &tick)
 			}
 		}()
 	}
@@ -2154,102 +2192,14 @@ func TestUpsertReplaceAcrossSymbols(t *testing.T) {
 	if s := e.Stats(); s.Live != 1 {
 		t.Fatalf("Live=%d, want 1", s.Live)
 	}
-	e.Match(&Tick{Symbol: "AAA", Bid: 1e9, Present: 1 << uint(PriceBid), TS: 100})
+	e.matchName("AAA", &Tick{Bid: 1e9, Present: 1 << uint(PriceBid), TS: 100})
 	if got := drainTriggers(e); len(got) != 0 {
 		t.Fatalf("AAA tick fired %+v, want nothing", got)
 	}
-	e.Match(&Tick{Symbol: "BBB", Bid: 1e9, Present: 1 << uint(PriceBid), TS: 100})
+	e.matchName("BBB", &Tick{Bid: 1e9, Present: 1 << uint(PriceBid), TS: 100})
 	got := drainTriggers(e)
 	if len(got) != 1 || got[0].ID != (AlertID{1}) {
 		t.Fatalf("BBB tick triggers=%+v, want exactly one fire of alert 1", got)
-	}
-}
-
-// TestFlusherParksRetiredSnapshotUntilReaderDrains pins the retireRelease
-// false branch: a snapshot retired while a reader still holds a pin must be
-// parked (not released), stay scannable, and leave e.parked on the next
-// applyBatch cycle after the reader unpins. TestCloseWaitsForReaders covers
-// only shutdownRelease; this path is asserted by zero other tests.
-func TestFlusherParksRetiredSnapshotUntilReaderDrains(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	e := New(DefaultConfig())
-	defer e.Close()
-	if err := e.Upsert(testSpec(1, "USDTRY", PriceBid, DirGTE, 425)); err != nil {
-		t.Fatal(err)
-	}
-	e.Sync()
-	sid, _ := e.syms.Get("USDTRY")
-	old := e.states[sid].snap.Load()
-	if !old.pin() {
-		t.Fatal("pin failed on a live snapshot")
-	}
-	if err := e.Cancel(AlertID{1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Upsert(testSpec(2, "USDTRY", PriceBid, DirGTE, 430)); err != nil {
-		t.Fatal(err)
-	}
-	e.Sync()
-	if !slices.Contains(e.parked, old) {
-		t.Fatal("retired snapshot with a pinned reader was not parked")
-	}
-	// Parked must stay scannable: the pre-cancel tree is intact.
-	if got := old.trees[treeIndex(PriceBid, DirGTE)].Len(); got != 1 {
-		t.Fatalf("parked snapshot tree Len=%d, want 1 (pre-cancel count)", got)
-	}
-	old.unpin()
-	// Any later batch re-runs the parked-release loop.
-	if err := e.Upsert(testSpec(3, "USDTRY", PriceBid, DirGTE, 435)); err != nil {
-		t.Fatal(err)
-	}
-	e.Sync()
-	if slices.Contains(e.parked, old) {
-		t.Fatal("parked snapshot lingered after its reader drained")
-	}
-}
-
-// TestCloseWaitsForParkedReaders pins Close's parked-snapshot drain
-// loop: a snapshot that retired into e.parked while pinned must also block
-// Close (its trees can only be freed once the reader drains). The states[]
-// loop alone never exercises the `for _, s := range e.parked` branch.
-func TestCloseWaitsForParkedReaders(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	e := New(DefaultConfig())
-	if err := e.Upsert(testSpec(1, "USDTRY", PriceBid, DirGTE, 425)); err != nil {
-		t.Fatal(err)
-	}
-	e.Sync()
-	sid, _ := e.syms.Get("USDTRY")
-	s0 := e.states[sid].snap.Load()
-	if !s0.pin() {
-		t.Fatal("pin failed on S0")
-	}
-	if err := e.Cancel(AlertID{1}); err != nil {
-		t.Fatal(err)
-	}
-	e.Sync() // publishes S1; S0 retires into e.parked (readers==1)
-	s1 := e.states[sid].snap.Load()
-	if !s1.pin() {
-		t.Fatal("pin failed on S1")
-	}
-	closed := make(chan struct{})
-	go func() {
-		e.Close()
-		close(closed)
-	}()
-	select {
-	case <-closed:
-		s0.unpin()
-		s1.unpin()
-		t.Fatal("Close returned while S0/S1 were pinned")
-	case <-time.After(50 * time.Millisecond):
-	}
-	s0.unpin()
-	s1.unpin()
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close did not complete after both readers drained")
 	}
 }
 
@@ -2459,7 +2409,7 @@ func TestUpsertReplacePausedSlot(t *testing.T) {
 	if st, ok := e.Status(AlertID{1}); !ok || st != StatusActive {
 		t.Fatalf("Status after paused replace = (%v, %v), want (StatusActive, true)", st, ok)
 	}
-	e.Match(&Tick{Symbol: "USDTRY", Bid: 435, Present: 1 << uint(PriceBid), TS: 100})
+	e.matchName("USDTRY", &Tick{Bid: 435, Present: 1 << uint(PriceBid), TS: 100})
 	got := drainTriggers(e)
 	if len(got) != 1 || got[0].ID != (AlertID{1}) {
 		t.Fatalf("triggers=%+v, want exactly one fire of the replacement", got)
@@ -2511,7 +2461,7 @@ func TestCancelPausedAlert(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mu.Lock()
-	oldIdx := entryIdx(e.refs[AlertID{2}].e)
+	oldIdx := entryIdx(e.refs[AlertID{2}].key())
 	e.mu.Unlock()
 	if err := e.Upsert(testSpec(2, "USDTRY", PriceBid, DirGTE, 480)); err != nil {
 		t.Fatalf("phase 2: replace of paused alert err=%v, want nil", err)
@@ -2533,43 +2483,6 @@ func TestCancelPausedAlert(t *testing.T) {
 	// cannot be recycled within this test, so the retired bit is stable.
 	if w := e.slots.get(oldIdx).Load(); w&slotRetiredBit == 0 {
 		t.Fatal("phase 2: old slot did not acquire the retired bit")
-	}
-}
-
-// TestSnapshotPinBackoffPairsWithRetireRelease pins the reader/flusher pairing
-// on bare snapshots: pin's increment-then-recheck must always restore the
-// reader count to 0 when it backs off a retired snapshot, and retireRelease
-// must release exactly when the count reaches 0. No existing test calls pin
-// on a retired snapshot or exercises retireRelease's false branch.
-func TestSnapshotPinBackoffPairsWithRetireRelease(t *testing.T) {
-	// (a) Flush-order-first: retirement already marked when the reader pins.
-	s := newSnapshot(0)
-	s.retired.Store(true)
-	if s.pin() {
-		t.Fatal("pin succeeded on a retired snapshot")
-	}
-	if n := s.readers.Load(); n != 0 {
-		t.Fatalf("backed-off pin left readers=%d, want 0", n)
-	}
-	if !s.retireRelease() {
-		t.Fatal("retireRelease returned false with no readers")
-	}
-
-	// (b) Reader-first: the pin is held across retirement.
-	s2 := newSnapshot(0)
-	if !s2.pin() {
-		t.Fatal("pin failed on a live snapshot")
-	}
-	s2.retired.Store(true)
-	if s2.retireRelease() {
-		t.Fatal("retireRelease released while a reader held the snapshot")
-	}
-	s2.unpin()
-	if !s2.retireRelease() {
-		t.Fatal("retireRelease returned false after the reader drained")
-	}
-	if n := s2.readers.Load(); n != 0 {
-		t.Fatalf("readers=%d after release, want 0", n)
 	}
 }
 
@@ -2609,39 +2522,6 @@ func TestTriggerQueueOverflowDropsCountedExactly(t *testing.T) {
 	}
 }
 
-// TestInternerGetVisibilityImpliesName pins the happens-before between the
-// Interner's two maps: once Get(name) reports a symbol interned by another
-// goroutine, Name(id) must return the exact string — never "". Pins the
-// LoadOrCompute ordering (names.Store before ids publication) under -race.
-func TestInternerGetVisibilityImpliesName(t *testing.T) {
-	in := NewInterner()
-	const n = 1000
-	go func() {
-		for i := 0; i < n; i++ {
-			in.Intern(fmt.Sprintf("SYM%04d", i))
-		}
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for i := 0; i < n; i++ {
-		name := fmt.Sprintf("SYM%04d", i)
-		var id SymbolID
-		for {
-			got, ok := in.Get(name)
-			if ok {
-				id = got
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("symbol %d never became visible via Get within 5s", i)
-			}
-			runtime.Gosched()
-		}
-		if got := in.Name(id); got != name {
-			t.Fatalf("Name(%d)=%q, want %q — Get visibility did not imply Name", id, got, name)
-		}
-	}
-}
-
 // TestTriggersDrainableAfterClose pins the "channel is never closed by the
 // engine" contract: a queued trigger survives Close and Pop still delivers
 // it afterwards. Every existing test drains triggers before Close.
@@ -2652,7 +2532,7 @@ func TestTriggersDrainableAfterClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Sync()
-	e.Match(&Tick{Symbol: "USDTRY", Bid: 430, Present: TickAllPresent(), TS: 100})
+	e.matchName("USDTRY", &Tick{Bid: 430, Present: TickAllPresent(), TS: 100})
 	e.Close() // drain strictly after Close returned
 	tr, ok := e.Triggers().Pop()
 	if !ok || tr.ID != (AlertID{1}) || tr.Price != 430 {
@@ -2684,7 +2564,7 @@ func TestSlotArenaOutgrowsMaxAlerts(t *testing.T) {
 	if s := e.Stats(); s.Live != 1 {
 		t.Fatalf("Live = %d after churn, want 1", s.Live)
 	}
-	e.Match(&Tick{Symbol: "CHURN", Bid: churn, Present: 1 << uint(PriceBid), TS: 100})
+	e.matchName("CHURN", &Tick{Bid: churn, Present: 1 << uint(PriceBid), TS: 100})
 	if got := drainTriggers(e); len(got) != 1 || got[0].ID != (AlertID{1}) {
 		t.Fatalf("triggers = %+v, want exactly the last handout", got)
 	}

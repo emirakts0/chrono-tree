@@ -57,10 +57,10 @@ func TestOracle(t *testing.T) {
 	e.Sync()
 
 	ticks := make([]Tick, nTicks)
+	tickSyms := make([]string, nTicks)
 	for k := range ticks {
-		ticks[k] = Tick{
-			Symbol:  fmt.Sprintf("S%d", rng.Intn(20)),
-			Bid:     Price(rng.Intn(1600)),
+		tickSyms[k] = fmt.Sprintf("S%d", rng.Intn(20))
+		ticks[k] = Tick{Bid: Price(rng.Intn(1600)),
 			Ask:     Price(rng.Intn(1600)),
 			Mid:     Price(rng.Intn(1600)),
 			Last:    Price(rng.Intn(1600)),
@@ -73,8 +73,8 @@ func TestOracle(t *testing.T) {
 	// conditions, mirroring the spec's filter stages.
 	expected := map[AlertID]Price{}
 	for _, r := range recs {
-		for _, tk := range ticks {
-			if tk.Symbol != r.spec.Symbol {
+		for k, tk := range ticks {
+			if tickSyms[k] != r.spec.Symbol {
 				continue
 			}
 			price := priceOf(&tk, r.spec.PriceType)
@@ -94,7 +94,7 @@ func TestOracle(t *testing.T) {
 	}
 
 	for k := range ticks {
-		e.Match(&ticks[k])
+		e.matchName(tickSyms[k], &ticks[k])
 	}
 	got := map[AlertID]Price{}
 	for _, tr := range drainTriggers(e) {
@@ -165,7 +165,7 @@ func TestStressRace(t *testing.T) {
 				if price < 1 {
 					price = 1
 				}
-				e.Match(&Tick{Symbol: "HOT", Bid: price, Ask: price, Mid: price,
+				e.matchName("HOT", &Tick{Bid: price, Ask: price, Mid: price,
 					Last: price, Present: TickAllPresent(), TS: time.Now().UnixNano()})
 			}
 		}(p)
@@ -270,10 +270,10 @@ func TestOracleDims(t *testing.T) {
 	e.Sync()
 
 	ticks := make([]Tick, nTicks)
+	tickSyms := make([]string, nTicks)
 	for k := range ticks {
-		ticks[k] = Tick{
-			Symbol:  fmt.Sprintf("S%d", rng.Intn(20)),
-			Bid:     Price(rng.Intn(1600)),
+		tickSyms[k] = fmt.Sprintf("S%d", rng.Intn(20))
+		ticks[k] = Tick{Bid: Price(rng.Intn(1600)),
 			Ask:     Price(rng.Intn(1600)),
 			Mid:     Price(rng.Intn(1600)),
 			Last:    Price(rng.Intn(1600)),
@@ -285,8 +285,8 @@ func TestOracleDims(t *testing.T) {
 
 	expected := map[AlertID]Price{}
 	for _, r := range recs {
-		for _, tk := range ticks {
-			if tk.Symbol != r.spec.Symbol || tk.Dims != r.spec.Dims {
+		for k, tk := range ticks {
+			if tickSyms[k] != r.spec.Symbol || tk.Dims != r.spec.Dims {
 				continue
 			}
 			price := priceOf(&tk, r.spec.PriceType)
@@ -306,7 +306,7 @@ func TestOracleDims(t *testing.T) {
 	}
 
 	for k := range ticks {
-		e.Match(&ticks[k])
+		e.matchName(tickSyms[k], &ticks[k])
 	}
 	got := map[AlertID]Price{}
 	for _, tr := range drainTriggers(e) {
@@ -372,7 +372,7 @@ func TestStressRaceDims(t *testing.T) {
 				if price < 1 {
 					price = 1
 				}
-				e.Match(&Tick{Symbol: "HOT", Bid: price, Ask: price, Mid: price,
+				e.matchName("HOT", &Tick{Bid: price, Ask: price, Mid: price,
 					Last: price, Present: TickAllPresent(), TS: time.Now().UnixNano(),
 					Dims: Dims(uint16(rng.Intn(3)), uint16(rng.Intn(5)))})
 			}
