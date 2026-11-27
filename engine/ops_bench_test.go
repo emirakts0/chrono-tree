@@ -121,28 +121,36 @@ func BenchmarkCancel(b *testing.B) {
 	e.Sync()
 }
 
-// BenchmarkFireRemoval measures the fire path at scale: one tick crosses the
-// entire book, so ns/op ≈ per-fire cost (validity, CAS, trigger push,
-// removal enqueue) plus amortized scan.
+// BenchmarkFireRemoval measures the fire path at scale: each tick crosses a
+// whole book, so ns/op ≈ per-fire cost (validity, CAS, trigger push) plus
+// amortized scan and the span's removal enqueue. The book is rebuilt in
+// rounds of fireBook alerts: a single book of b.N outgrows RAM, because the
+// framework ramps b.N until the timed ticks alone reach benchtime — the
+// faster a fire gets, the larger that book would be.
 func BenchmarkFireRemoval(b *testing.B) {
+	const fireBook = 1 << 20
 	e := New(benchCfg())
 	defer e.Close()
 	b.StopTimer()
-	for i := 0; i < b.N; i++ {
-		a := AlertSpec{ID: mkID(uint32(i)), Symbol: "FIRE",
-			PriceType: PriceLast, Direction: DirGTE, TargetPrice: 100,
-			ValidFrom: 1}
-		if err := e.Upsert(a); err != nil {
-			b.Fatal(err)
-		}
-	}
-	e.Sync()
 	b.ResetTimer()
-	b.StartTimer() // ResetTimer does not resume a timer paused by StopTimer
-	e.Match(&Tick{Symbol: "FIRE", Last: 200, Present: 1 << uint(PriceLast),
-		TS: time.Now().UnixNano()})
-	b.StopTimer()
-	e.Sync()
+	for done := 0; done < b.N; {
+		n := min(fireBook, b.N-done)
+		for i := 0; i < n; i++ {
+			a := AlertSpec{ID: mkID(uint32(done + i)), Symbol: "FIRE",
+				PriceType: PriceLast, Direction: DirGTE, TargetPrice: 100,
+				ValidFrom: 1}
+			if err := e.Upsert(a); err != nil {
+				b.Fatal(err)
+			}
+		}
+		e.Sync()
+		b.StartTimer()
+		e.Match(&Tick{Symbol: "FIRE", Last: 200, Present: 1 << uint(PriceLast),
+			TS: time.Now().UnixNano()})
+		b.StopTimer()
+		e.Sync() // the fired book is unindexed before the next round
+		done += n
+	}
 }
 
 // BenchmarkSyncLatency measures the mutation queue round-trip: one upsert
