@@ -346,3 +346,111 @@ func TestSweepDrainsWholeDueSetInOneCall(t *testing.T) {
 		t.Fatalf("slot 0 status = %v, want StatusExpired", st)
 	}
 }
+
+// TestFiredSpanRunRemoval pins the flusher's run delete on a span wide
+// enough to drop whole tree nodes: exactly the fired entries leave, while
+// paused and not-yet-valid targets inside the span, targets beyond it, and
+// other dims blocks stay indexed and fire later.
+func TestFiredSpanRunRemoval(t *testing.T) {
+	for _, width := range []int{0, 2} {
+		for _, dir := range []Direction{DirGTE, DirLTE} {
+			firedSpanRunRemoval(t, width, dir)
+		}
+	}
+}
+
+func firedSpanRunRemoval(t *testing.T, width int, dir Direction) {
+	defer goleak.VerifyNone(t)
+	const total, crossed, lateTS = 3000, 2500, 1000
+	cfg := DefaultConfig()
+	cfg.DimCount = width
+	e := New(cfg)
+	defer e.Close()
+	dims := Dims()
+	if width > 0 {
+		dims = Dims(3, 4)
+	}
+	// Alert i sits i steps from the crossing side, so a tick at step
+	// crossed-1 crosses the first `crossed` of them in either direction.
+	target := func(i int) Price {
+		if dir == DirLTE {
+			return Price(10_000 - i)
+		}
+		return Price(10_000 + i)
+	}
+	held := func(i int) bool { return i%97 == 5 || i%251 == 7 }
+	var first, second []uint32
+	for i := 0; i < total; i++ {
+		a := lastSpec(uint32(i), "R", dir, target(i), dims)
+		if i%251 == 7 {
+			a.ValidFrom = lateTS
+		}
+		if err := e.Upsert(a); err != nil {
+			t.Fatal(err)
+		}
+		if i%97 == 5 {
+			if err := e.SetStatus(a.ID, StatusPaused); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i < crossed {
+			if held(i) {
+				second = append(second, uint32(i))
+			} else {
+				first = append(first, uint32(i))
+			}
+		}
+	}
+	others := 0
+	if width > 0 { // the neighbouring blocks on both sides, same prices
+		for _, d := range [][dimMax]uint16{Dims(3, 3), Dims(3, 5)} {
+			for i := 0; i < 200; i++ {
+				if err := e.Upsert(lastSpec(uint32(total+others), "R", dir, target(i), d)); err != nil {
+					t.Fatal(err)
+				}
+				others++
+			}
+		}
+	}
+	e.Sync()
+	indexed := func() int {
+		sid, _ := e.syms.Get("R")
+		return e.states[sid].snap.Load().trees[treeIndex(PriceLast, dir)].Len()
+	}
+
+	wantIDs(t, "span", firedIDs(e, "R", target(crossed-1), 1, dims), first...)
+	if n, want := indexed(), total+others-len(first); n != want {
+		t.Fatalf("width %d dir %d: %d entries indexed after the span removal, want %d", width, dir, n, want)
+	}
+	if live := int(e.Stats().Live); live != total+others-len(first) {
+		t.Fatalf("width %d dir %d: %d live after the span removal, want %d", width, dir, live, total+others-len(first))
+	}
+
+	// What the span held back is still indexed: resumed and valid, it fires.
+	for i := 5; i < total; i += 97 {
+		if err := e.SetStatus(mkID(uint32(i)), StatusActive); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantIDs(t, "held", firedIDs(e, "R", target(crossed-1), lateTS, dims), second...)
+	if n, want := indexed(), total+others-crossed; n != want {
+		t.Fatalf("width %d dir %d: %d entries indexed at the end, want %d", width, dir, n, want)
+	}
+	if d := e.Triggers().Dropped(); d != 0 {
+		t.Fatalf("%d triggers dropped; the comparison above is not exhaustive", d)
+	}
+
+	// A run that is the whole tree (width 0) empties it in one step; the
+	// tree must still index and fire what arrives afterwards.
+	if n := len(firedIDs(e, "R", target(total-1), lateTS, dims)); n != total-crossed {
+		t.Fatalf("width %d dir %d: the rest fired %d, want %d", width, dir, n, total-crossed)
+	}
+	if n := indexed(); n != others {
+		t.Fatalf("width %d dir %d: %d entries indexed after everything fired, want %d", width, dir, n, others)
+	}
+	if err := e.Upsert(lastSpec(1<<20, "R", dir, target(0), dims)); err != nil {
+		t.Fatal(err)
+	}
+	e.Sync()
+	wantIDs(t, "after emptying", firedIDs(e, "R", target(0), lateTS, dims), 1<<20)
+}

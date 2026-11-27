@@ -4,6 +4,8 @@ import (
 	"math"
 	"slices"
 	"time"
+
+	"github.com/tidwall/btype"
 )
 
 // stateFor interns sym and guarantees an initial published snapshot. The
@@ -74,6 +76,17 @@ func (e *Engine) runFlusher() {
 type refClean struct {
 	id   AlertID
 	meta uint64
+}
+
+// rangeDeleteMin is the shortest run cut with a range delete. A range delete
+// costs two descents and three small allocations whatever its length; below
+// four entries, deleting them one by one is as fast or faster.
+const rangeDeleteMin = 4
+
+// firedRun is n consecutive tree entries, all fired, starting at first.
+type firedRun struct {
+	first entry
+	n     int
 }
 
 // pending is one symbol's copy-on-write state while a batch is applied.
@@ -148,6 +161,7 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 	bySym := e.bySym         // cold path; map is fine
 	now := time.Now()        // one clock read per batch
 	removals := e.refBuf[:0] // flusher-owned scratch; no per-batch alloc
+	parked := e.parkBuf[:0]  // slots this batch retired, parked in one go
 	var syncs []chan struct{}
 	for i := range batch {
 		m := &batch[i]
@@ -193,30 +207,61 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 			}
 			// Retire the slot (gen-gated, duplicate removals park at most
 			// once); refs/live cleanup is deferred to one locked pass below.
-			e.slots.retireGen(entryIdx(m.e), entryGen(m.e), now)
+			if e.slots.retireGen(entryIdx(m.e), entryGen(m.e)) {
+				parked = append(parked, entryIdx(m.e))
+			}
 			removals = append(removals, refClean{id: m.e.id, meta: m.e.meta})
 		case mutRemoveFired:
 			// Only fired entries go: anything else in the span is either
-			// live or owned by its own mutRemove.
-			fired := e.firedBuf[:0]
+			// live or owned by its own mutRemove. The walk settles each
+			// fired entry's slot and ledger; the tree is cut afterwards, a
+			// run of consecutive fired entries at a time.
+			runs := e.runBuf[:0]
+			var head [rangeDeleteMin]entry // the current run's first entries
+			n := 0
+			closeRun := func() {
+				if n >= rangeDeleteMin {
+					runs = append(runs, firedRun{first: head[0], n: n})
+				} else {
+					for i := range n {
+						runs = append(runs, firedRun{first: head[i], n: 1})
+					}
+				}
+				n = 0
+			}
 			end := entryKeyMax(m.e.dims, m.hi)
 			for en := range tree.Ascend(m.e) {
 				if e.cmp(en, end) > 0 {
 					break
 				}
-				if e.slots.triggered(entryIdx(en), entryGen(en)) {
-					fired = append(fired, en)
+				if !e.slots.triggered(entryIdx(en), entryGen(en)) {
+					closeRun()
+					continue
+				}
+				if n < len(head) {
+					head[n] = en
+				}
+				n++
+				if e.slots.retireGen(entryIdx(en), entryGen(en)) {
+					parked = append(parked, entryIdx(en))
+				}
+				removals = append(removals, refClean{id: en.id, meta: en.meta})
+			}
+			closeRun()
+			for i := range runs {
+				// One range delete drops whole nodes without copying them;
+				// entry by entry, every leaf of the run is copied first and
+				// then emptied (~800x slower on a 100k run).
+				if r := &runs[i]; r.n == 1 {
+					tree.Delete(r.first)
+				} else if at, ok := tree.IndexOf(r.first); ok {
+					tree.DeleteRangeAtOptions(at, r.n, btype.DeleteRangeOptions{NoReturn: true})
 				}
 			}
-			for i := range fired {
-				tree.Delete(fired[i])
-				e.slots.retireGen(entryIdx(fired[i]), entryGen(fired[i]), now)
-				removals = append(removals, refClean{id: fired[i].id, meta: fired[i].meta})
-			}
-			if len(fired) > 0 {
+			if len(runs) > 0 {
 				p.noteLoss(m.e.dims)
 			}
-			e.firedBuf = fired
+			e.runBuf = runs
 		}
 	}
 	// One refs pass per batch, not per removal: only a ref that is still the
@@ -246,6 +291,10 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 		p.st.snap.Store(p.next) // the old snapshot is the GC's once its scans return
 	}
 	clear(bySym)
+	// Parked once the entries are unpublished, under one lock for the batch:
+	// a lock per slot was a third of a fired span's removal.
+	e.slots.park(parked, now)
+	e.parkBuf = parked
 	for _, d := range syncs {
 		close(d)
 	}

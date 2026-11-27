@@ -111,7 +111,9 @@ One package, no network, no I/O — everything follows one decision:
   CAS flips a status slot, and one queued removal per scan hands the fired
   span to the flusher. Until it lands, a per-snapshot edge marks how far each
   tree is already consumed, so later ticks skip the fired backlog instead of
-  re-walking it. Upserts gate, intern, enqueue, and publish under one lock —
+  re-walking it. The flusher cuts each run of consecutive fired entries out
+  of the tree with one range delete — a burst's cleanup drops whole nodes
+  instead of copying and emptying them. Upserts gate, intern, enqueue, and publish under one lock —
   a removal never overtakes the insert it targets.
 - **Delivery** — winners land on a bounded lock-free ring (`Pop` / `PopBatch`,
   parking on `Ready`); a scan hands over its fires a batch at a time, so a

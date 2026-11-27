@@ -128,8 +128,7 @@ func TestSlotArena(t *testing.T) {
 		a.setStatus(idx, StatusActive)
 	}
 	// Retire two slots; they must not be reusable until recycle's grace passes.
-	a.retire(7, time.Now())
-	a.retire(8, time.Now())
+	a.park([]uint32{7, 8}, time.Now())
 	for i := 0; i < 10; i++ {
 		if idx, _ := a.alloc(); idx == 7 || idx == 8 {
 			t.Fatal("retired slot reused before recycle")

@@ -51,6 +51,43 @@ state: MatchIdle 54 → 15, MatchIdleSameSymbol 39 → 4.
 - `Match` takes a resolved symbol id instead of hashing a string per tick;
 - a tick that crosses neither edge of a tree never calls into its scan.
 
+## Fired-span removal (flusher; 1M alerts in one tree)
+
+```
+go test ./engine -run '^$' -bench='FiredSpanRemoval' -benchtime=20x -benchmem
+```
+
+One tick fires `k` alerts at the low end of the tree; timed from the tick's
+return to a `Sync` barrier, so it is the flusher unindexing the span (tree
+delete, slot retire, ledger cleanup). `holes` pauses every 100th alert in the
+span: the fired entries form runs of 99 instead of one.
+
+| Span | per span | ns/alert | B/op | before: per span | B/op |
+|---|---:|---:|---:|---:|---:|
+| k1 | ~21 µs | — | 22 KB | ~21 µs | 22 KB |
+| k16 | ~21 µs | — | 19 KB | ~25 µs | 21 KB |
+| k1000 | 209 µs | 209 | 110 KB | 653 µs | 327 KB |
+| k100000 | 23.8 ms | 238 | 10.0 MB | 63.2 ms | 32.6 MB |
+| k1000/holes | 285 µs | 288 | 191 KB | 624 µs | 323 KB |
+| k100000/holes | 27.2 ms | 274 | 16.6 MB | 62.0 ms | 32.4 MB |
+
+"Before" is the build that deleted fired entries one by one, interleaved on
+the same machine state. Two changes, measured separately on the 100k span:
+
+- the flusher cuts each run of consecutive fired entries with one range
+  delete (63 → 30 ms): the tree's share went from ~36 ms to ~0.1 ms, because
+  whole nodes are dropped instead of copied and emptied;
+- a retired slot is a 16-byte pointer-free record parked once per batch
+  (30 → 24 ms): the list of slots awaiting recycle holds every removal of the
+  last two reaper intervals, and at 32 bytes with a pointer each its growth
+  and its GC scan were the next largest cost. One lock per batch instead of
+  one per slot is ~4% of that on its own.
+
+What remains per alert is mostly the ledger lookup. Small spans are the fixed
+cost of a flusher round (wake-up, copying the path to the leaf) and move with
+the noise; runs shorter than four entries are still deleted one by one, which
+is as fast at that length.
+
 ## Control plane
 
 | Benchmark | ns/op | B/op | allocs/op |

@@ -224,3 +224,70 @@ func BenchmarkMatchIdleSameSymbol(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkFiredSpanRemoval measures the flusher unindexing what one tick
+// fired: k alerts at the low end of a 1M-alert GTE tree, timed from the
+// tick's return to a Sync barrier. ns/alert is that per removed alert (tree
+// delete, slot retire, ledger cleanup). The holes variant pauses every 100th
+// alert in the span, so the fired entries form runs of 99 rather than one.
+func BenchmarkFiredSpanRemoval(b *testing.B) {
+	const book = 1 << 20
+	for _, holes := range []bool{false, true} {
+		for _, k := range []int{1, 16, 1000, 100_000} {
+			name := fmt.Sprintf("k%d", k)
+			if holes {
+				if k < 1000 {
+					continue
+				}
+				name += "/holes"
+			}
+			b.Run(name, func(b *testing.B) {
+				e := New(benchCfg())
+				defer e.Close()
+				spec := func(i int) AlertSpec {
+					return AlertSpec{ID: mkID(uint32(i)), Symbol: "SPAN", PriceType: PriceLast,
+						Direction: DirGTE, TargetPrice: Price(i), ValidFrom: 1}
+				}
+				paused := func(i int) bool { return holes && i%100 == 50 }
+				for i := 0; i < book; i++ {
+					if err := e.Upsert(spec(i)); err != nil {
+						b.Fatal(err)
+					}
+					if i < k && paused(i) {
+						if err := e.SetStatus(mkID(uint32(i)), StatusPaused); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+				e.Sync()
+				sid, _ := e.Symbol("SPAN")
+				tick := Tick{Last: Price(k - 1), Present: 1 << uint(PriceLast)}
+				fired := 0
+				b.ReportAllocs()
+				b.StopTimer()
+				b.ResetTimer()
+				for n := 0; n < b.N; n++ {
+					tick.TS = time.Now().UnixNano()
+					e.Match(sid, &tick)
+					b.StartTimer()
+					e.Sync()
+					b.StopTimer()
+					for i := 0; i < k; i++ { // refill the span for the next round
+						if paused(i) {
+							continue
+						}
+						fired++
+						if err := e.Upsert(spec(i)); err != nil {
+							b.Fatal(err)
+						}
+					}
+					e.Sync()
+				}
+				if live := e.Stats().Live; live != book {
+					b.Fatalf("book drifted to %d alerts, want %d", live, book)
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(fired), "ns/alert")
+			})
+		}
+	}
+}

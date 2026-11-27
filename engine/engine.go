@@ -162,7 +162,8 @@ type Engine struct {
 	triggers  *TriggerQueue
 	expiry    btype.Table[expEntry] // owned by the reaper only
 	refBuf    []refClean            // flusher-owned: per-batch refs-cleanup scratch
-	firedBuf  []entry               // flusher-owned: one fired span's entries
+	parkBuf   []uint32              // flusher-owned: slots retired by the batch
+	runBuf    []firedRun            // flusher-owned: one fired span's runs
 	bySym     map[SymbolID]*pending // flusher-owned: per-batch COW state
 	cmp       func(a, b entry) int  // the trees' comparator
 

@@ -190,14 +190,17 @@ type slotArena struct {
 	chunks  []*slotChunk // fixed length, indexed idx>>slotChunkBits
 	free    []uint32
 	retired []retiredSlot
+	epoch   time.Time // retired times count from here
 	next    uint32
 }
 
 type slotChunk = [slotChunkSize]atomic.Uint32 // 256 KiB
 
+// retiredSlot is pointer-free and 16 bytes: a burst parks millions of them,
+// and a time.Time each would double the list and have the GC scan it.
 type retiredSlot struct {
 	idx uint32
-	at  time.Time
+	at  time.Duration // since the arena's epoch (monotonic)
 }
 
 const slotChunkBits = 16
@@ -211,7 +214,7 @@ const slotGenShift = 9
 // of pointers). MaxAlerts bounds live alerts, not handouts: replace churn
 // keeps allocating while retired slots wait out the recycle grace.
 func newSlotArena() *slotArena {
-	return &slotArena{chunks: make([]*slotChunk, 1<<(32-slotChunkBits))}
+	return &slotArena{chunks: make([]*slotChunk, 1<<(32-slotChunkBits)), epoch: time.Now()}
 }
 
 func (a *slotArena) alloc() (idx, gen uint32) {
@@ -318,42 +321,49 @@ func (a *slotArena) triggered(idx, gen uint32) bool {
 	return w>>slotGenShift == gen && slotStatus(w) == StatusTriggered
 }
 
-// retire parks a freed slot until recycle moves it past its grace period.
-// Low-level: it does not touch the slot word; production paths use retireGen.
-func (a *slotArena) retire(idx uint32, at time.Time) {
+// park queues freed slots until recycle moves them past their grace period:
+// one lock for everything a flusher batch retired. Low-level: it does not
+// touch the slot words; production paths gate each idx with retireGen.
+func (a *slotArena) park(idxs []uint32, at time.Time) {
+	if len(idxs) == 0 {
+		return
+	}
+	since := at.Sub(a.epoch)
 	a.mu.Lock()
-	a.retired = append(a.retired, retiredSlot{idx: idx, at: at})
+	for _, idx := range idxs {
+		a.retired = append(a.retired, retiredSlot{idx: idx, at: since})
+	}
 	a.mu.Unlock()
 }
 
 // retireGen sets the retired bit iff gen still identifies the current
-// occupant and the bit is clear, then parks the slot for recycling. Only the
-// first removal per handout parks the slot, which makes duplicate mutRemoves
-// harmless.
-func (a *slotArena) retireGen(idx, gen uint32, at time.Time) {
+// occupant and the bit is clear, and reports whether it did: the caller then
+// owes the slot one park. Only the first removal per handout wins, which
+// makes duplicate mutRemoves harmless.
+func (a *slotArena) retireGen(idx, gen uint32) bool {
 	s := a.get(idx)
 	for {
 		w := s.Load()
 		if w&slotRetiredBit != 0 {
-			return // already retired by the first landing
+			return false // already retired by the first landing
 		}
 		if w>>slotGenShift != gen {
-			return // stale: the slot belongs to a newer occupant
+			return false // stale: the slot belongs to a newer occupant
 		}
 		if s.CompareAndSwap(w, w|slotRetiredBit) {
-			break
+			return true
 		}
 	}
-	a.retire(idx, at)
 }
 
 // recycle returns retired slots older than before to the free list.
 func (a *slotArena) recycle(before time.Time) {
+	cut := before.Sub(a.epoch)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	i := 0
 	for ; i < len(a.retired); i++ {
-		if a.retired[i].at.After(before) {
+		if a.retired[i].at > cut {
 			break
 		}
 		a.free = append(a.free, a.retired[i].idx)
