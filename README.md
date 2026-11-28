@@ -132,66 +132,52 @@ delivery, match dims — live in **[examples.md](examples.md)**.
 ## Benchmarks
 
 ```
-go test ./engine -run '^$' -bench='SweepHold(100k|1M|5M)(Dims)?$' -benchtime=1x -benchmem -count=3
-go test ./engine -run '^$' -bench='Sweep(100k|1M|5M)(Dims)?$' -benchtime=1x -benchmem -count=3
-go test ./engine -run '^$' -bench='Upsert' -benchmem -count=3
+go test ./engine -run '^$' -bench 'Replay|Churn|TickLatency' -benchtime=5x -count=3 -timeout 90m
+go test ./engine -run '^$' -bench 'Burst' -benchtime=50x -count=3
+go test ./engine -run '^$' -bench 'Activation' -benchtime=50000x -count=3
+go test ./engine -run '^$' -bench 'Memory' -benchtime=3x -count=3
+go test ./engine -run '^$' -bench 'Upsert|Cancel|SyncLatency|MatchIdle|FiredSpanRemoval' -benchmem -count=3
 ```
 
-AMD Ryzen 5 5600H (6 cores / 12 threads; g12 is SMT), Linux/amd64, go1.27.0.
+AMD Ryzen 5 5600H (6 cores / 12 threads; 12 procs is SMT), Linux/amd64,
+go1.27.4. Medians of three runs; the full tables, the method and the spread
+are in **[BENCHMARKS.md](BENCHMARKS.md)**.
+
+Every session replays the same market: prices in base units at 8–18 decimals,
+each symbol on a random walk, 500 symbols mixed on one 2M-tick tape, bid, ask,
+mid and last on every tick, alert targets crowding around the spot. A session
+counts only after it is verified — against an exact oracle on a static book,
+against the alert ledger under churn, and for zero dropped triggers.
 
 > `Match` never allocates — pinned by `TestMatchZeroAllocs`/`TestMatchDimsZeroAllocs`.
-> Nonzero `B/op` is flusher/reaper churn that scales with fire rate, amortized
-> to under one allocation per tick.
 
-Fires pinned at 50k across all `SweepHold*` runs; population scales 100k → 5M.
+Tick throughput, wall-clock ns per tick with the whole engine on 1, 4 or 12
+cores (± is the session-to-session deviation):
 
-| benchmark | ns/op | B/op | allocs/op | |
-|---|---:|---:|---:|---|
-| SweepHold100k-g1 | 34 | 8 | 0 | 100k alerts, 50k fires, no match dims |
-| SweepHold100k-g4 | 12 | 8 | 0 | |
-| **SweepHold100k-g12** | **6** | **5** | **0** | |
-| SweepHold1M-g1 | 50 | 12 | 0 | 1M alerts, 50k fires |
-| SweepHold1M-g4 | 11 | 6 | 0 | |
-| **SweepHold1M-g12** | **8** | **3** | **0** | |
-| SweepHold5M-g1 | 33 | 6 | 0 | 5M alerts, 50k fires |
-| SweepHold5M-g4 | 11 | 9 | 0 | |
-| **SweepHold5M-g12** | **6** | **2** | **0** | |
-| SweepHold100kDims-g1 | 121 | 23 | 0 | SweepHold100k with 2 match dims |
-| SweepHold100kDims-g4 | 34 | 26 | 0 | |
-| **SweepHold100kDims-g12** | **16** | **14** | **0** | |
-| SweepHold1MDims-g1 | 163 | 75 | 0 | SweepHold1M with 2 match dims |
-| SweepHold1MDims-g4 | 41 | 31 | 0 | |
-| **SweepHold1MDims-g12** | **17** | **11** | **0** | |
-| SweepHold5MDims-g1 | 188 | 72 | 0 | SweepHold5M with 2 match dims |
-| SweepHold5MDims-g4 | 48 | 30 | 0 | |
-| **SweepHold5MDims-g12** | **20** | **11** | **0** | |
+| book | 1 proc | 4 procs | 12 procs |
+|---|---:|---:|---:|
+| 100k alerts | 86 ±4% | 26 ±10% | **13 ±12%** |
+| 1M alerts | 206 ±9% | 38 ±4% | **21 ±8%** |
+| 1M, two match dims | 617 ±7% | 113 ±7% | **52 ±10%** |
+| 1M, a few popular symbols | 113 ±8% | 31 ±15% | **15 ±12%** |
+| 1M, 90% on one symbol | 95 ±7% | 21 ±2% | **12 ±10%** |
+| 1M, 0.75–1M adds and cancels per second | 195 ±11% | 35 ±5% | **19 ±5%** |
 
-Sustained-load sweep (`Sweep*`): the same timeframe with fires proportional to
-population (50–70%).
+One tick and what follows it, on the 1M book:
 
-| benchmark | ns/op | B/op | allocs/op | |
-|---|---:|---:|---:|---|
-| Sweep100k-g1 | 29 | 7 | 0 | 100k alerts across 500 symbols, no match dims |
-| Sweep100k-g4 | 10 | 9 | 0 | |
-| **Sweep100k-g12** | **7** | **5** | **0** | |
-| Sweep1M-g1 | 84 | 29 | 0 | 1M alerts across the same 500 symbols |
-| Sweep1M-g4 | 20 | 9 | 0 | |
-| **Sweep1M-g12** | **11** | **5** | **0** | |
-| Sweep5M-g1 | 225 | 44 | 0 | 5M alerts across the same 500 symbols |
-| Sweep5M-g4 | 64 | 23 | 0 | |
-| **Sweep5M-g12** | **45** | **10** | **0** | |
-| Sweep100kDims-g1 | 121 | 22 | 0 | Sweep100k with 2 match dims |
-| Sweep100kDims-g4 | 35 | 17 | 0 | |
-| **Sweep100kDims-g12** | **18** | **11** | **0** | |
-| Sweep1MDims-g1 | 271 | 74 | 0 | Sweep1M with 2 match dims |
-| Sweep1MDims-g4 | 70 | 58 | 0 | |
-| **Sweep1MDims-g12** | **50** | **29** | **0** | |
-| Sweep5MDims-g1 | 590 | 62 | 0 | Sweep5M with 2 match dims |
-| Sweep5MDims-g4 | 113 | 40 | 0 | |
-| **Sweep5MDims-g12** | **64** | **27** | **0** | |
+| | p50 | p99 | p99.9 | worst |
+|---|---:|---:|---:|---:|
+| a `Match` call (includes a 30 ns clock read) | 50 ns | 2.2 µs | 5.1 µs | 0.48 ms |
+| tick to trigger, consumer parked on `Ready` | 36 µs | 123 µs | 1.9 ms | 3.4 ms |
+| `Upsert` to matchable, quiet engine | 5.4 µs | 16 µs | 38 µs | 0.35 ms |
+| `Upsert` to matchable, under tick and churn load | 18 µs | 0.42 ms | 1.3 ms | 128 ms |
 
-Sustained-load sweep, both families: 500 symbols, 1.2M ticks per scenario,
-price-band frontiers advancing.
+- **A tick that crosses nothing** costs 16 ns (21 ns carrying all four quote
+  fields).
+- **A fire** costs 30–33 ns per alert when one tick fires 1k–100k of them, and
+  166–221 ns more for the flusher to unindex it.
+- **A resting alert** costs 261 bytes of heap on the 1M book (299 with a
+  deadline).
 
 ---
 

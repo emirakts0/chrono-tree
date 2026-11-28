@@ -2,501 +2,454 @@ package engine
 
 import (
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
-// Sweep campaign constants.
-const (
-	sweepSymbols = 500 // SYM000..SYM499
-	sweepSeconds = 12  // virtual seconds per run
-	sweepTPS     = 200 // ticks per symbol per virtual second; 1.2M total
-	sweepBandLo  = 100 // LTE targets live in [0, sweepBandLo)
-	sweepBandHi  = 200 // GTE targets live in (sweepBandLo, sweepBandHi]
+// The session benchmarks replay a market's tape (bench_market_test.go)
+// through a freshly loaded engine. One benchmark iteration is one whole
+// session, so -benchtime=Nx sets how many sessions a run averages over, and
+// the figures that matter are the custom metrics, not ns/op:
+//
+//	ns/tick      wall time per tick, all feed goroutines together
+//	feed-ns/tick the part of ns/tick that is the benchmark's own feed loop
+//	stddev-%     session-to-session deviation of ns/tick within the run
+//	fires/tick   how much of the tape fires
+//	ns/fire      time spent in firing ticks, per alert fired
+//	p50-ns …     distribution of single Match calls
+//	trig-p50-ns… tick arrival to its trigger in the consumer's hands
+//
+// Each session is checked before it counts: against the oracle on a static
+// book, against the live-alert ledger under churn, and for zero drops.
 
-	// sweepHoldFires pins total fires in hold scenarios (genSweep
-	// fixedFires > 0), so ns/op varies with the resident population only.
-	sweepHoldFires = 50_000
-)
-
-// sweepSchedule is a precomputed sustained-load scenario: per-symbol alert
-// specs, per-symbol tick timelines in firing order, and the oracle — the
-// exact number of alerts the schedule fires.
-type sweepSchedule struct {
-	alerts    [][]AlertSpec
-	ticks     [][]Tick // per symbol; the symbol is alerts[sym][0].Symbol
-	total     int      // total ticks across all symbols
-	wantFires int      // oracle: alerts crossed by the tick frontiers
-}
-
-// comboDims returns the dim vector for permutation c (0..8): (c/3, c%3).
-func comboDims(c int) [dimMax]uint16 { return Dims(uint16(c/3), uint16(c%3)) }
-
-// gteTarget places GTE target i of n. Standard mode (fireN 0) spreads all
-// targets over the full band. Hold mode puts the first fireN targets inside
-// the frontier span (they all fire) and the rest one unit beyond it — the +1
-// keeps integer truncation from landing a non-firing target on the span's
-// top price, which the frontier does reach.
-func gteTarget(i, n, fireN, span int) Price {
-	if fireN == 0 {
-		return Price(sweepBandLo + (sweepBandHi-sweepBandLo)*(2*i+1)/(2*n))
+// benchSession runs sessions of m until the benchmark has its time. With
+// churnRate set, that many mutations per second run beside the feed. timed
+// selects what is measured: throughput from GOMAXPROCS feed goroutines, or
+// every Match timed from one.
+func benchSession(b *testing.B, m market, churnRate int, timed bool) {
+	if testing.Short() && m.alerts > 200_000 {
+		b.Skip("book over 200k alerts; skipped by -short")
 	}
-	if i < fireN {
-		return Price(sweepBandLo + span*(2*i+1)/(2*fireN))
+	sc := m.generate(1)
+	queue := sc.wantFires
+	if churnRate > 0 {
+		queue += 1 << 20 // alerts the churn adds can fire too
 	}
-	j, rest := i-fireN, n-fireN
-	return Price(sweepBandLo + span + 1 + (sweepBandHi-sweepBandLo-span-1)*(2*j+1)/(2*rest))
-}
-
-// lteTarget mirrors gteTarget below the band midpoint.
-func lteTarget(i, n, fireN, span int) Price {
-	if fireN == 0 {
-		return Price(sweepBandLo - sweepBandLo*(2*i+1)/(2*n))
-	}
-	if i < fireN {
-		return Price(sweepBandLo - span*(2*i+1)/(2*fireN))
-	}
-	j, rest := i-fireN, n-fireN
-	return Price((sweepBandLo - span - 1) * (2*j + 1) / (2 * rest))
-}
-
-// genSweep builds the deterministic sweep scenario. Alerts are spread evenly
-// over sweepSymbols, half GTE (evenly spaced in (100,200]) and half LTE
-// (evenly spaced in [0,100)) — disjoint bands, so a GTE-phase tick's Descend
-// probe never reaches LTE targets and an LTE-phase tick's Ascend probe never
-// reaches GTE targets. Each virtual second advances each frontier by 5% of
-// its band, with the second's ticks uniform in the sub-band and shuffled.
-// After sweepSeconds the population is ~60% depleted and both trees stay
-// live. The oracle replays the frontiers (running max per GTE dim combo,
-// running min per LTE dim combo) and counts exactly which alerts fire.
-// With fixedFires > 0 (hold mode) the fire count is pinned instead: targets
-// inside the frontier span all fire and the rest sit beyond it, so the
-// schedule always fires fixedFires regardless of population.
-// Hold mode's first firing target per direction lands on the band boundary
-// 100, where the GTE and LTE bands meet; probes still never cross because
-// tick prices stay strictly inside (100,160] / [40,100).
-func genSweep(seed int64, alerts, fixedFires int, dimmed bool) *sweepSchedule {
-	rng := rand.New(rand.NewSource(seed))
-	combos := 1
-	if dimmed {
-		combos = 9
-	}
-	perSym := alerts / sweepSymbols
-	nGTE := perSym / 2
-	nLTE := perSym - nGTE
-	advance := (sweepBandHi - sweepBandLo) / 20 // 5% of a 100-wide band
-	// Hold mode (fixedFires > 0) pins the fire count: fireGTE/fireLTE
-	// targets per symbol sit inside the frontier span and all fire; the
-	// rest sit beyond the final frontier, where no scan ever reaches.
-	fireGTE, fireLTE := 0, 0
-	if fixedFires > 0 {
-		perSymFires := fixedFires / sweepSymbols
-		if perSymFires == 0 || perSymFires%2 != 0 || perSymFires/2 > nGTE || perSymFires/2 > nLTE {
-			panic(fmt.Sprintf("genSweep: fixedFires %d not realizable for %d alerts", fixedFires, alerts))
-		}
-		fireGTE, fireLTE = perSymFires/2, perSymFires/2
-	}
-	// span is the frontier's total travel: every GTE target in
-	// (100, 100+span] and LTE target in [100-span, 100) is crossed.
-	span := advance * sweepSeconds
-
-	s := &sweepSchedule{
-		alerts: make([][]AlertSpec, sweepSymbols),
-		ticks:  make([][]Tick, sweepSymbols),
-	}
-	for sym := 0; sym < sweepSymbols; sym++ {
-		symName := fmt.Sprintf("SYM%03d", sym)
-		idBase := uint32(sym * perSym)
-
-		for i := 0; i < nGTE; i++ {
-			t := gteTarget(i, nGTE, fireGTE, span)
-			s.alerts[sym] = append(s.alerts[sym], AlertSpec{
-				ID: mkID(idBase + uint32(i)), Symbol: symName,
-				PriceType: PriceLast, Direction: DirGTE, TargetPrice: t,
-				ValidFrom: 1, Dims: comboDims(i % combos),
-			})
-		}
-		for i := 0; i < nLTE; i++ {
-			t := lteTarget(i, nLTE, fireLTE, span)
-			s.alerts[sym] = append(s.alerts[sym], AlertSpec{
-				ID: mkID(idBase + uint32(nGTE+i)), Symbol: symName,
-				PriceType: PriceLast, Direction: DirLTE, TargetPrice: t,
-				ValidFrom: 1, Dims: comboDims(i % combos),
-			})
-		}
-
-		maxGTE := make([]Price, combos) // running frontier per dim combo
-		for i := range maxGTE {
-			maxGTE[i] = Price(sweepBandLo)
-		}
-		minLTE := make([]Price, combos)
-		for i := range minLTE {
-			minLTE[i] = Price(sweepBandLo)
-		}
-
-		tickIdx := 0
-		for sec := 1; sec <= sweepSeconds; sec++ {
-			gLo := Price(sweepBandLo + advance*(sec-1))
-			gHi := Price(sweepBandLo + advance*sec) // GTE sub-band (gLo, gHi]
-			lLo := Price(sweepBandLo - advance*sec) // LTE sub-band [lLo, lHi)
-			lHi := Price(sweepBandLo - advance*(sec-1))
-			secTicks := make([]Tick, 0, sweepTPS)
-			for i := 0; i < sweepTPS/2; i++ { // GTE phase
-				p := gLo + 1 + Price(rng.Int63n(int64(gHi-gLo)))
-				c := tickIdx % combos
-				if p > maxGTE[c] {
-					maxGTE[c] = p
-				}
-				secTicks = append(secTicks, Tick{Last: p,
-					Present: 1 << uint(PriceLast), TS: int64(1)<<40 + int64(tickIdx),
-					Dims: comboDims(c)})
-				tickIdx++
-			}
-			for i := 0; i < sweepTPS/2; i++ { // LTE phase
-				p := lLo + Price(rng.Int63n(int64(lHi-lLo)))
-				c := tickIdx % combos
-				if p < minLTE[c] {
-					minLTE[c] = p
-				}
-				secTicks = append(secTicks, Tick{Last: p,
-					Present: 1 << uint(PriceLast), TS: int64(1)<<40 + int64(tickIdx),
-					Dims: comboDims(c)})
-				tickIdx++
-			}
-			rng.Shuffle(len(secTicks), func(a, b int) {
-				secTicks[a], secTicks[b] = secTicks[b], secTicks[a]
-			})
-			s.ticks[sym] = append(s.ticks[sym], secTicks...)
-		}
-		s.total += len(s.ticks[sym])
-
-		// Oracle: a GTE alert fires iff its combo's frontier reached its
-		// target (some GTE-phase tick price >= target); LTE mirrored.
-		for _, a := range s.alerts[sym] {
-			c := 0
-			if dimmed {
-				c = int(a.Dims[0])*3 + int(a.Dims[1])
-			}
-			if (a.Direction == DirGTE && maxGTE[c] >= a.TargetPrice) ||
-				(a.Direction == DirLTE && minLTE[c] <= a.TargetPrice) {
-				s.wantFires++
-			}
-		}
-	}
-	return s
-}
-
-// TestSweepGeneratorDeterministic pins the schedule's determinism: the same
-// seed must produce identical alerts, ticks, and oracle count.
-func TestSweepGeneratorDeterministic(t *testing.T) {
-	for _, tc := range []struct {
-		alerts     int
-		fixedFires int
-	}{{20_000, 0}, {100_000, sweepHoldFires}} {
-		a := genSweep(1, tc.alerts, tc.fixedFires, false)
-		b := genSweep(1, tc.alerts, tc.fixedFires, false)
-		if a.total != b.total || a.wantFires != b.wantFires {
-			t.Fatalf("fires=%d: totals diverge: (%d,%d) vs (%d,%d)",
-				tc.fixedFires, a.total, a.wantFires, b.total, b.wantFires)
-		}
-		for sym := range a.ticks {
-			if len(a.alerts[sym]) != len(b.alerts[sym]) || len(a.ticks[sym]) != len(b.ticks[sym]) {
-				t.Fatalf("fires=%d: symbol %d: length mismatch", tc.fixedFires, sym)
-			}
-			for i := range a.ticks[sym] {
-				if a.ticks[sym][i] != b.ticks[sym][i] {
-					t.Fatalf("fires=%d: symbol %d tick %d diverged", tc.fixedFires, sym, i)
-				}
-			}
-			for i := range a.alerts[sym] {
-				if a.alerts[sym][i] != b.alerts[sym][i] {
-					t.Fatalf("fires=%d: symbol %d alert %d diverged", tc.fixedFires, sym, i)
-				}
-			}
-		}
-	}
-}
-
-// TestSweepGeneratorCalibration checks that every standard scenario fires
-// 50–70% of its population, every hold scenario fires 50k ± 1%, and all
-// schedule exactly 500 × 200 × 12 = 1.2M ticks.
-func TestSweepGeneratorCalibration(t *testing.T) {
-	scenarios := []struct {
-		alerts     int
-		fixedFires int
-		dimmed     bool
-	}{
-		{100_000, 0, false}, {1_000_000, 0, false}, {5_000_000, 0, false},
-		{100_000, 0, true}, {1_000_000, 0, true}, {5_000_000, 0, true},
-		{100_000, sweepHoldFires, false}, {1_000_000, sweepHoldFires, false}, {5_000_000, sweepHoldFires, false},
-		{100_000, sweepHoldFires, true}, {1_000_000, sweepHoldFires, true}, {5_000_000, sweepHoldFires, true},
-	}
-	for _, sc := range scenarios {
-		if testing.Short() && sc.alerts > 200_000 {
-			continue
-		}
-		s := genSweep(1, sc.alerts, sc.fixedFires, sc.dimmed)
-		if want := sweepSymbols * sweepTPS * sweepSeconds; s.total != want {
-			t.Errorf("alerts=%d fires=%d dimmed=%v: total ticks %d, want %d",
-				sc.alerts, sc.fixedFires, sc.dimmed, s.total, want)
-		}
-		switch {
-		case sc.fixedFires > 0:
-			if d := s.wantFires - sc.fixedFires; d < -sc.fixedFires/100 || d > sc.fixedFires/100 {
-				t.Errorf("alerts=%d dimmed=%v: fires %d, want %d ±1%%",
-					sc.alerts, sc.dimmed, s.wantFires, sc.fixedFires)
-			}
-		default:
-			frac := float64(s.wantFires) / float64(sc.alerts)
-			if frac < 0.50 || frac > 0.70 {
-				t.Errorf("alerts=%d dimmed=%v: fire fraction %.3f, want 0.50–0.70",
-					sc.alerts, sc.dimmed, frac)
-			}
-		}
-	}
-}
-
-// checkEngineMatchesOracle feeds a schedule to a fresh engine and verifies
-// the engine fires exactly the oracle's count with zero drops.
-func checkEngineMatchesOracle(t *testing.T, s *sweepSchedule, dimmed bool) {
-	t.Helper()
-	cfg := DefaultConfig()
-	if dimmed {
-		cfg.DimCount = 2
-	}
-	e := New(cfg)
-	defer e.Close()
-	for sym := range s.alerts {
-		for _, a := range s.alerts[sym] {
-			if err := e.Upsert(a); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	e.Sync()
-	for sym := range s.ticks {
-		sid, _ := e.Symbol(s.alerts[sym][0].Symbol)
-		for i := range s.ticks[sym] {
-			e.Match(sid, &s.ticks[sym][i])
-		}
-	}
-	q := e.Triggers()
-	n := 0
-	for {
-		if _, ok := q.Pop(); !ok {
-			break
-		}
-		n++
-	}
-	if n != s.wantFires {
-		t.Fatalf("dimmed=%v: engine fired %d, oracle predicted %d", dimmed, n, s.wantFires)
-	}
-	if d := q.Dropped(); d != 0 {
-		t.Fatalf("dimmed=%v: %d triggers dropped", dimmed, d)
-	}
-}
-
-// TestSweepOracleMatchesEngine is the ground-truth check: feeding the
-// schedule to a real engine must fire exactly the alerts the oracle
-// predicts, with zero drops.
-func TestSweepOracleMatchesEngine(t *testing.T) {
-	for _, dimmed := range []bool{false, true} {
-		s := genSweep(1, 5_000, 0, dimmed)
-		frac := float64(s.wantFires) / 5_000
-		if frac < 0.50 || frac > 0.70 {
-			t.Fatalf("dimmed=%v: fire fraction %.3f, want 0.50–0.70", dimmed, frac)
-		}
-		checkEngineMatchesOracle(t, s, dimmed)
-	}
-}
-
-// TestSweepHoldOracleMatchesEngine is the hold-mode ground truth: the 100k
-// hold scenario (50% fire fraction, the densest hold case) must fire exactly
-// what the oracle predicts. Smaller populations can't realize 50k fires
-// (need ≥ 100 firing targets per symbol), so 100k is the floor.
-func TestSweepHoldOracleMatchesEngine(t *testing.T) {
-	for _, dimmed := range []bool{false, true} {
-		s := genSweep(1, 100_000, sweepHoldFires, dimmed)
-		if d := s.wantFires - sweepHoldFires; d < -sweepHoldFires/100 || d > sweepHoldFires/100 {
-			t.Fatalf("dimmed=%v: hold generator out of calibration: fires %d, want %d ±1%%",
-				dimmed, s.wantFires, sweepHoldFires)
-		}
-		checkEngineMatchesOracle(t, s, dimmed)
-	}
-}
-
-// benchSweep runs one full sustained-load sweep as the benchmark body. The
-// schedule is precomputed, the engine preloaded and synced, and a trigger
-// consumer drains out of band; the timed op is a striped worker fan-out
-// replaying the per-symbol tick arrays. b.N is pinned to the schedule
-// length, so run with -benchtime=1x; ns/op is per tick.
-func benchSweep(b *testing.B, alerts, fixedFires int, dimmed bool) {
-	s := genSweep(1, alerts, fixedFires, dimmed)
-	switch {
-	case fixedFires > 0:
-		if d := s.wantFires - fixedFires; d < -fixedFires/100 || d > fixedFires/100 {
-			b.Fatalf("hold generator out of calibration: fires %d, want %d ±1%%", s.wantFires, fixedFires)
-		}
-	default:
-		if frac := float64(s.wantFires) / float64(alerts); frac < 0.50 || frac > 0.70 {
-			b.Fatalf("sweep generator out of calibration: fire fraction %.3f (want 0.50–0.70)", frac)
-		}
-	}
-	cfg := DefaultConfig()
-	// Queue capacity above any scenario's total possible fires — hold fires
-	// are bounded by fixedFires; standard fires are bounded by alerts —
-	// rounded up to the next power of two.
-	qcap := 1 << 20
-	if fixedFires == 0 {
-		for qcap < alerts {
-			qcap <<= 1
-		}
-	}
-	cfg.TriggerQueueSize = qcap
-	if dimmed {
-		cfg.DimCount = 2
-	}
-	e := New(cfg)
-	defer e.Close()
-	for sym := range s.alerts {
-		for _, a := range s.alerts[sym] {
-			if err := e.Upsert(a); err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
-	e.Sync()
-
-	// run drives the striped fan-out under the benchmark timer: worker w
-	// replays symbols w, w+workers, ..., so work is perfectly balanced and
-	// no worker shares a cursor.
-	workers := runtime.GOMAXPROCS(0)
-	sids := make([]SymbolID, sweepSymbols) // resolved once, as a feed would
-	for sym := range sids {
-		sids[sym], _ = e.Symbol(s.alerts[sym][0].Symbol)
-	}
-	run := func(match func(SymbolID, *Tick)) {
-		b.ResetTimer()
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func(w int) {
-				defer wg.Done()
-				for sym := w; sym < sweepSymbols; sym += workers {
-					ticks := s.ticks[sym]
-					for i := range ticks {
-						match(sids[sym], &ticks[i])
-					}
-				}
-			}(w)
-		}
-		wg.Wait()
+	var (
+		perTick         []float64 // ns/tick, one per session
+		fires, firingNs int64
+		muts            int64
+		churned         time.Duration
+		match, deliver  = new(latHist), new(latHist)
+	)
+	for b.Loop() {
 		b.StopTimer()
-	}
-
-	b.N = s.total
-	b.ReportAllocs()
-
-	done := make(chan struct{})
-	finished := make(chan struct{})
-	var fired atomic.Int64
-	go func() {
-		q := e.Triggers()
-		buf := make([]Trigger, 1024)
-		drain := func() {
-			for n := q.PopBatch(buf); n > 0; n = q.PopBatch(buf) {
-				fired.Add(int64(n))
+		e := sc.newEngine(b, queue)
+		epoch := time.Now()
+		var onBatch func([]Trigger)
+		if timed {
+			onBatch = func(ts []Trigger) {
+				now := stamp(epoch)
+				for i := range ts {
+					deliver.record(time.Duration(now - ts[i].TS))
+				}
 			}
 		}
-		for {
-			select {
-			case <-q.Ready():
-				drain()
-			case <-done:
-				drain() // every push has returned: empty means finished
-				close(finished)
-				return
+		c := consume(e.Triggers(), onBatch)
+		runtime.GC() // loading the book left garbage that is not the session's to collect
+		var cursor atomic.Int64
+		var ch *churner
+		if churnRate > 0 {
+			ch = sc.churn(e, churnRate, &cursor)
+		}
+		before := b.Elapsed()
+
+		b.StartTimer()
+		var counted int64
+		if timed {
+			var ns int64
+			counted, ns = sc.replayTimed(e, epoch, match, &cursor)
+			firingNs += ns
+		} else {
+			sc.replay(e.Match, runtime.GOMAXPROCS(0), &cursor)
+		}
+		b.StopTimer()
+
+		perTick = append(perTick, float64(b.Elapsed()-before)/float64(len(sc.tape)))
+		if ch != nil {
+			ch.finish()
+			if ch.err != nil {
+				b.Fatal(ch.err)
+			}
+			muts += ch.ops
+			churned += ch.ran
+		}
+		fired := c.finish()
+		fires += fired
+		if d := e.Triggers().Dropped(); d != 0 {
+			b.Fatalf("%d triggers dropped: the session did less work than it is charged for", d)
+		}
+		if timed && counted != fired {
+			b.Fatalf("feed loop counted %d fires, consumer received %d", counted, fired)
+		}
+		if ch == nil {
+			if fired != int64(sc.wantFires) {
+				b.Fatalf("engine fired %d, oracle predicted %d", fired, sc.wantFires)
+			}
+		} else {
+			e.Sync()
+			want := int64(len(sc.book)) + ch.upserts - ch.cancels - fired
+			if live := int64(e.Stats().Live); live != want {
+				b.Fatalf("live = %d after the session, ledger says %d", live, want)
 			}
 		}
-	}()
-
-	run(e.Match)
-	close(done)
-	<-finished
-
-	if got := fired.Load(); got != int64(s.wantFires) {
-		b.Fatalf("consumer counted %d fires, oracle says %d — harness mismatch", got, s.wantFires)
+		e.Close()
+		e = nil
+		runtime.GC() // or two engines are resident while the next one loads
+		b.StartTimer()
 	}
-	if d := e.Triggers().Dropped(); d != 0 {
-		b.Fatalf("%d triggers dropped — fire calibration invalid", d)
+
+	ticks := float64(len(perTick) * len(sc.tape))
+	b.ReportMetric(float64(fires)/ticks, "fires/tick")
+	if churnRate > 0 {
+		b.ReportMetric(float64(muts)/churned.Seconds(), "mut/s")
 	}
+	if !timed {
+		mean, sd := meanStddev(perTick)
+		b.ReportMetric(mean, "ns/tick")
+		b.ReportMetric(100*sd/mean, "stddev-%")
+		b.ReportMetric(sc.feedFloor(runtime.GOMAXPROCS(0)), "feed-ns/tick")
+		return
+	}
+	// ns/tick is left out here: it would mostly be the clock.
+	match.report(b, "")
+	deliver.report(b, "trig-")
+	b.ReportMetric(float64(firingNs)/float64(fires), "ns/fire")
+	b.ReportMetric(float64(clockFloor()), "clock-ns")
 }
 
-// benchSweepPinned runs the sweep scenario at GOMAXPROCS 1, 4, and 12 as
-// named sub-benchmarks, pinning parallelism inside each sub-benchmark before
-// the fan-out reads GOMAXPROCS(0). Do not pass -cpu; the gN suffix carries
-// the value.
-func benchSweepPinned(b *testing.B, alerts, fixedFires int, dimmed bool) {
-	for _, g := range []int{1, 4, 12} {
-		b.Run(fmt.Sprintf("g%d", g), func(b *testing.B) {
-			old := runtime.GOMAXPROCS(g)
-			defer runtime.GOMAXPROCS(old)
-			benchSweep(b, alerts, fixedFires, dimmed)
+// eachProcs runs f as procs=N sub-benchmarks with GOMAXPROCS pinned to 1, 4
+// and every CPU. Do not use -cpu for this: with b.Loop, testing (go1.27)
+// measures the first entry of a -cpu list at the GOMAXPROCS left over from
+// before and reports it under that entry's name.
+func eachProcs(b *testing.B, f func(b *testing.B)) {
+	n := runtime.NumCPU()
+	for _, procs := range slices.Compact([]int{1, min(4, n), n}) {
+		b.Run(fmt.Sprintf("procs=%d", procs), func(b *testing.B) {
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+			f(b)
 		})
 	}
 }
 
-// BenchmarkSweep100k: 100k alerts across 500 symbols, no match dims.
-func BenchmarkSweep100k(b *testing.B) { benchSweepPinned(b, 100_000, 0, false) }
-
-// BenchmarkSweep1M: 1M alerts across 500 symbols.
-func BenchmarkSweep1M(b *testing.B) { benchSweepPinned(b, 1_000_000, 0, false) }
-
-// BenchmarkSweep100kDims: the 100k scenario with 2 match dims (9
-// combinations).
-func BenchmarkSweep100kDims(b *testing.B) { benchSweepPinned(b, 100_000, 0, true) }
-
-// BenchmarkSweep1MDims: the 1M scenario with 2 match dims (9 combinations).
-func BenchmarkSweep1MDims(b *testing.B) { benchSweepPinned(b, 1_000_000, 0, true) }
-
-// BenchmarkSweep5M: 5M alerts across the same 500 symbols.
-func BenchmarkSweep5M(b *testing.B) { benchSweepPinned(b, 5_000_000, 0, false) }
-
-// BenchmarkSweep5MDims: the 5M scenario with 2 match dims (9 combinations).
-func BenchmarkSweep5MDims(b *testing.B) { benchSweepPinned(b, 5_000_000, 0, true) }
-
-// BenchmarkSweepHold100k: 100k alerts, total fires pinned at 50k. The hold
-// family isolates resident-population cost (tree depth, cache/heap pressure,
-// slot-arena footprint) from fire/density cost: fires and scan work are
-// constant across the family while population varies.
-func BenchmarkSweepHold100k(b *testing.B) {
-	benchSweepPinned(b, 100_000, sweepHoldFires, false)
+// BenchmarkReplay is tick throughput over a static book, fed from as many
+// goroutines as the sub-benchmark has procs.
+func BenchmarkReplay(b *testing.B) {
+	for _, m := range []market{
+		newMarket("uniform", 100_000),
+		newMarket("uniform", 1_000_000),
+		newMarket("uniform", 5_000_000),
+		newMarket("dims", 100_000),
+		newMarket("dims", 1_000_000),
+		newMarket("skewed", 1_000_000),
+		newMarket("hot", 1_000_000),
+	} {
+		b.Run(m.name, func(b *testing.B) {
+			eachProcs(b, func(b *testing.B) { benchSession(b, m, 0, false) })
+		})
+	}
 }
 
-// BenchmarkSweepHold1M: 1M alerts, total fires pinned at 50k.
-func BenchmarkSweepHold1M(b *testing.B) {
-	benchSweepPinned(b, 1_000_000, sweepHoldFires, false)
+// BenchmarkChurn is tick throughput while alerts are added and cancelled at
+// a fixed rate: every published batch hands the feed a new snapshot, and its
+// garbage is collected under the feed's feet.
+func BenchmarkChurn(b *testing.B) {
+	for _, rate := range []int{100_000, 1_000_000} {
+		b.Run("rate="+si(rate), func(b *testing.B) {
+			eachProcs(b, func(b *testing.B) { benchSession(b, newMarket("uniform", 1_000_000), rate, false) })
+		})
+	}
 }
 
-// BenchmarkSweepHold5M: 5M alerts, total fires pinned at 50k.
-func BenchmarkSweepHold5M(b *testing.B) {
-	benchSweepPinned(b, 5_000_000, sweepHoldFires, false)
+// BenchmarkTickLatency times every Match of a session from one feed goroutine:
+// the service time of a single tick, and how long its trigger takes to
+// reach a consumer parked on Ready. The feed is replayed back to back, so
+// these are not queueing delays.
+func BenchmarkTickLatency(b *testing.B) {
+	for _, m := range []market{
+		newMarket("uniform", 100_000),
+		newMarket("uniform", 1_000_000),
+		newMarket("skewed", 1_000_000),
+		newMarket("hot", 1_000_000),
+	} {
+		b.Run(m.name, func(b *testing.B) { benchSession(b, m, 0, true) })
+	}
+	b.Run("uniform/alerts=1M/churn=100k", func(b *testing.B) {
+		benchSession(b, newMarket("uniform", 1_000_000), 100_000, true)
+	})
 }
 
-// BenchmarkSweepHold100kDims: the 100k hold scenario with 2 match dims.
-func BenchmarkSweepHold100kDims(b *testing.B) {
-	benchSweepPinned(b, 100_000, sweepHoldFires, true)
+// btcSpot is 64250.12345678 at 8 decimals.
+const btcSpot = Price(6_425_012_345_678)
+
+// BenchmarkBurst is a sudden move on one symbol: a single tick jumps over
+// the nearest alerts of a 1M-alert book and fires them all. ns/op is that
+// one Match call; per alert fired it reports the fire itself (ns/fire), the
+// trigger reaching the consumer (deliver-ns/fire, from the tick's arrival to
+// the last trigger popped) and the flusher unindexing the span
+// (remove-ns/fire, from Match's return to a Sync barrier).
+func BenchmarkBurst(b *testing.B) {
+	const book = 1_000_000
+	for _, fires := range []int{1_000, 10_000, 100_000} {
+		b.Run("fires="+si(fires), func(b *testing.B) {
+			if testing.Short() {
+				b.Skip("1M-alert book; skipped by -short")
+			}
+			rng := rand.New(rand.NewPCG(1, 0))
+			targets := make([]Price, book)
+			for i := range targets {
+				targets[i] = btcSpot + 1 + Price(rng.ExpFloat64()*alertReach*float64(btcSpot))
+			}
+			slices.Sort(targets)
+			k := fires
+			for k < book && targets[k] == targets[fires-1] {
+				k++ // a tick at the level fires everything resting on it
+			}
+			spec := func(i int) AlertSpec {
+				return AlertSpec{ID: mkID(uint32(i)), Symbol: "BTCUSDT", PriceType: PriceLast,
+					Direction: DirGTE, TargetPrice: targets[i], ValidFrom: 1}
+			}
+			cfg := DefaultConfig()
+			cfg.TriggerQueueSize = 2 * k
+			e := New(cfg)
+			defer e.Close()
+			for i := range book {
+				if err := e.Upsert(spec(i)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			e.Sync()
+			sid, _ := e.Symbol("BTCUSDT")
+
+			epoch := time.Now()
+			delivered := make(chan int64, 1)
+			got := 0
+			c := consume(e.Triggers(), func(ts []Trigger) {
+				if got += len(ts); got == k {
+					got = 0
+					delivered <- stamp(epoch)
+				}
+			})
+			tick := Tick{Last: targets[fires-1], Present: 1 << PriceLast}
+			var deliverNs, removeNs int64
+			rounds := 0
+			for b.Loop() {
+				before := e.triggers.tail.Load()
+				tick.TS = stamp(epoch)
+				e.Match(sid, &tick)
+				b.StopTimer()
+				returned := time.Now()
+				e.Sync()
+				removeNs += int64(time.Since(returned))
+				if n := int(e.triggers.tail.Load() - before); n != k {
+					b.Fatalf("burst fired %d alerts, want %d", n, k)
+				}
+				deliverNs += <-delivered - tick.TS
+				for i := range k { // re-arm the span for the next burst
+					if err := e.Upsert(spec(i)); err != nil {
+						b.Fatal(err)
+					}
+				}
+				e.Sync()
+				rounds++
+				b.StartTimer()
+			}
+			c.finish()
+			if d := e.Triggers().Dropped(); d != 0 {
+				b.Fatalf("%d triggers dropped", d)
+			}
+			all := float64(rounds * k)
+			b.ReportMetric(float64(b.Elapsed())/all, "ns/fire")
+			b.ReportMetric(float64(deliverNs)/all, "deliver-ns/fire")
+			b.ReportMetric(float64(removeNs)/all, "remove-ns/fire")
+		})
+	}
 }
 
-// BenchmarkSweepHold1MDims: the 1M hold scenario with 2 match dims.
-func BenchmarkSweepHold1MDims(b *testing.B) {
-	benchSweepPinned(b, 1_000_000, sweepHoldFires, true)
+// BenchmarkActivation measures how long a new alert takes to become
+// matchable: from the Upsert call to the flusher publishing a snapshot that
+// holds it. idle is a quiet engine with a 1M-alert book; load adds four feed
+// goroutines replaying the tape and 100k mutations per second ahead of the
+// new alert in the flusher's queue (the tape loops, so past its first lap the
+// fires are the alerts the churn itself keeps adding).
+func BenchmarkActivation(b *testing.B) {
+	for _, load := range []bool{false, true} {
+		name := "idle"
+		if load {
+			name = "load"
+		}
+		b.Run(name, func(b *testing.B) {
+			if runtime.GOMAXPROCS(0) < 3 {
+				b.Skip("needs 3 Ps: the watcher spins on one while the flusher runs on another")
+			}
+			m := newMarket("uniform", 1_000_000)
+			if testing.Short() {
+				m = newMarket("uniform", 100_000)
+			}
+			sc := m.generate(1)
+			e := sc.newEngine(b, 1<<20)
+			defer e.Close()
+
+			// The probe symbol is off the tape, so its snapshot changes only
+			// when one of this benchmark's own inserts is published.
+			rng := rand.New(rand.NewPCG(3, 0))
+			spec := func(i int) AlertSpec {
+				return AlertSpec{ID: mkID(1<<31 + uint32(i)), Symbol: "PROBE", PriceType: PriceLast,
+					Direction: DirGTE, ValidFrom: 1,
+					TargetPrice: btcSpot + 1 + Price(rng.ExpFloat64()*alertReach*float64(btcSpot))}
+			}
+			next := 0
+			for ; next < m.alerts/m.symbols; next++ { // an average symbol's book
+				if err := e.Upsert(spec(next)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			e.Sync()
+			sid, _ := e.Symbol("PROBE")
+			st := &e.states[sid]
+
+			if load {
+				stop := make(chan struct{})
+				var cursor, laps atomic.Int64
+				var feed sync.WaitGroup
+				feed.Go(func() {
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						cursor.Store(0)
+						sc.replay(e.Match, 4, &cursor)
+						laps.Add(1)
+					}
+				})
+				c := consume(e.Triggers(), nil)
+				ch := sc.churn(e, 100_000, &cursor)
+				defer func() {
+					close(stop)
+					feed.Wait()
+					ch.finish()
+					c.finish()
+				}()
+				// The first lap fires a quarter of the resting book at once;
+				// let the flusher get past that before measuring steady load.
+				for laps.Load() == 0 {
+					time.Sleep(time.Millisecond)
+				}
+				e.Sync()
+			}
+
+			// The watcher never parks, so what it reports is the publish
+			// itself and not its own wake-up. The caller does park while it
+			// waits, as a request handler returning to its socket would.
+			var armed atomic.Pointer[snapshot]
+			var quit atomic.Bool
+			seen := make(chan time.Time)
+			var watcher sync.WaitGroup
+			watcher.Go(func() {
+				for !quit.Load() {
+					if old := armed.Load(); old != nil && st.snap.Load() != old {
+						at := time.Now()
+						armed.Store(nil)
+						seen <- at
+					}
+				}
+			})
+			h := new(latHist)
+			for b.Loop() {
+				a := spec(next)
+				next++
+				armed.Store(st.snap.Load())
+				t0 := time.Now()
+				if err := e.Upsert(a); err != nil {
+					b.Fatal(err)
+				}
+				h.record((<-seen).Sub(t0))
+			}
+			quit.Store(true)
+			watcher.Wait()
+			h.report(b, "")
+			b.ReportMetric(float64(clockFloor()), "clock-ns")
+		})
+	}
 }
 
-// BenchmarkSweepHold5MDims: the 5M hold scenario with 2 match dims.
-func BenchmarkSweepHold5MDims(b *testing.B) {
-	benchSweepPinned(b, 5_000_000, sweepHoldFires, true)
+// footprint collects, returns freed memory to the OS, and reports the live
+// heap and what the process still holds from the OS.
+func footprint() (heap, held int64) {
+	debug.FreeOSMemory()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc), int64(m.Sys - m.HeapReleased)
+}
+
+// BenchmarkMemory measures what a resting alert costs in memory: the growth
+// from an empty engine to a loaded, settled one, per alert. heap-B/alert is
+// live heap; held-B/alert is what the process keeps from the OS, which adds
+// allocator fragmentation, GC metadata and the mutation queue's recycled
+// chunks. ns/op is the bulk load. The expiring variant gives every alert a
+// deadline, and so an entry in the reaper's expiry table.
+func BenchmarkMemory(b *testing.B) {
+	for _, alerts := range []int{100_000, 1_000_000} {
+		for _, expiring := range []bool{false, true} {
+			name := "alerts=" + si(alerts)
+			if expiring {
+				name += "/expiring"
+			}
+			b.Run(name, func(b *testing.B) {
+				if testing.Short() && alerts > 200_000 {
+					b.Skip("book over 200k alerts; skipped by -short")
+				}
+				m := newMarket("uniform", alerts)
+				m.ticks = 0
+				sc := m.generate(1)
+				if expiring {
+					day := time.Now().Add(24 * time.Hour).UnixNano()
+					for i := range sc.book {
+						sc.book[i].Expires = day + int64(i)
+					}
+				}
+				var heap, held int64
+				loads := 0
+				for b.Loop() {
+					b.StopTimer()
+					e := New(DefaultConfig())
+					heap0, held0 := footprint()
+					b.StartTimer()
+					sc.populate(b, e)
+					b.StopTimer()
+					for e.expQ.pending() > 0 { // the reaper is still registering deadlines
+						time.Sleep(time.Millisecond)
+					}
+					heap1, held1 := footprint()
+					heap += heap1 - heap0
+					held += held1 - held0
+					loads++
+					e.Close()
+					b.StartTimer()
+				}
+				n := float64(loads * alerts)
+				b.ReportMetric(float64(heap)/n, "heap-B/alert")
+				b.ReportMetric(float64(held)/n, "held-B/alert")
+				b.ReportMetric(float64(b.Elapsed())/n, "ns/alert")
+			})
+		}
+	}
 }

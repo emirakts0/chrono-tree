@@ -4,171 +4,128 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
-// benchCfg raises MaxAlerts so insert-style benchmarks can let the framework
-// ramp b.N freely: capping b.N instead hangs the harness, which re-runs the
-// benchmark with a larger N until one run reaches benchtime — a capped run
-// never does. The raised limit costs nothing (slot chunks allocate lazily);
-// any benchtime long enough to exhaust it would need a book far beyond RAM.
+// The benchmarks here time one operation each, on the same book the session
+// benchmarks use: 100k alerts over 500 symbols, targets around each spot.
+
+// benchCfg raises MaxAlerts for benchmarks whose book grows with every
+// iteration: a long -benchtime must not run into the default cap. The raised
+// limit costs nothing, slot chunks allocate lazily.
 func benchCfg() Config {
 	cfg := DefaultConfig()
 	cfg.MaxAlerts = 1 << 27
 	return cfg
 }
 
-// BenchmarkUpsert measures control-plane insert cost end to end (gate,
-// intern, refs publish, mutation enqueue). Symbol strings are precomputed so
-// the timed loop carries no fmt noise; ns/op is per upsert; Sync is outside
-// the timer.
+// opsBook is the alert stream the control-plane benchmarks draw from.
+func opsBook() []AlertSpec {
+	m := newMarket("uniform", 100_000)
+	m.ticks = 0
+	return m.generate(1).book
+}
+
+// BenchmarkUpsert measures a control-plane insert end to end: gate, intern,
+// ledger publish, mutation enqueue. The flusher applies it off the clock.
 func BenchmarkUpsert(b *testing.B) {
-	syms := make([]string, 500)
-	for i := range syms {
-		syms[i] = fmt.Sprintf("S%03d", i)
-	}
+	book := opsBook()
 	e := New(benchCfg())
 	defer e.Close()
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		a := AlertSpec{ID: mkID(uint32(i)), Symbol: syms[i%500],
-			PriceType: PriceLast, Direction: DirGTE, TargetPrice: Price(100 + i%97),
-			ValidFrom: 1}
+	i := 0
+	for b.Loop() {
+		a := book[i%len(book)]
+		a.ID = mkID(uint32(i))
+		i++
 		if err := e.Upsert(a); err != nil {
 			b.Fatal(err)
 		}
 	}
-	b.StopTimer()
-	e.Sync()
 }
 
 // BenchmarkUpsertReplace measures the same-ID replace path: terminal CAS on
-// the old handout, its removal enqueue, and the new handout's insert. Live
-// stays at 1, so no book cap is needed.
+// the old handout, its removal enqueue, and the new handout's insert.
 func BenchmarkUpsertReplace(b *testing.B) {
+	book := opsBook()
 	e := New(DefaultConfig())
 	defer e.Close()
-	if err := e.Upsert(AlertSpec{ID: mkID(1), Symbol: "REPL", PriceType: PriceLast,
-		Direction: DirGTE, TargetPrice: 100, ValidFrom: 1}); err != nil {
-		b.Fatal(err)
-	}
-	e.Sync()
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		a := AlertSpec{ID: mkID(1), Symbol: "REPL", PriceType: PriceLast,
-			Direction: DirGTE, TargetPrice: Price(100 + i%97), ValidFrom: 1}
+	i := 0
+	for b.Loop() {
+		a := book[i%len(book)]
+		a.ID, a.Symbol = mkID(1), book[0].Symbol
+		i++
 		if err := e.Upsert(a); err != nil {
 			b.Fatal(err)
 		}
 	}
-	b.StopTimer()
-	e.Sync()
 }
 
-// BenchmarkUpsertParallel measures insert throughput under contention: many
-// goroutines upserting distinct IDs through the single gate/publish critical
-// section. ns/op is wall-clock per op across all goroutines.
+// BenchmarkUpsertParallel measures inserts under contention: every goroutine
+// goes through the one gate-and-publish critical section. ns/op is wall
+// clock per insert across all of them.
 func BenchmarkUpsertParallel(b *testing.B) {
-	syms := make([]string, 500)
-	for i := range syms {
-		syms[i] = fmt.Sprintf("P%03d", i)
-	}
+	book := opsBook()
 	e := New(benchCfg())
 	defer e.Close()
 	var next atomic.Uint32
 	b.ReportAllocs()
-	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			i := next.Add(1) - 1
-			a := AlertSpec{ID: mkID(i), Symbol: syms[i%500],
-				PriceType: PriceLast, Direction: DirGTE, TargetPrice: Price(100 + i%97),
-				ValidFrom: 1}
+			a := book[int(i)%len(book)]
+			a.ID = mkID(i)
 			if err := e.Upsert(a); err != nil {
 				b.Error(err) // FailNow is main-goroutine-only under RunParallel
 				return
 			}
 		}
 	})
-	b.StopTimer()
-	e.Sync()
+	b.StopTimer() // Close drains the flusher's backlog; that is not an insert
 }
 
-// BenchmarkCancel measures Cancel's CAS + removal-enqueue + refs path.
+// BenchmarkCancel measures Cancel: ledger lookup, terminal CAS, removal
+// enqueue. Alerts to cancel are loaded in batches off the clock.
 func BenchmarkCancel(b *testing.B) {
+	const batch = 1 << 16
+	book := opsBook()
 	e := New(benchCfg())
 	defer e.Close()
-	b.StopTimer()
-	for i := 0; i < b.N; i++ {
-		a := AlertSpec{ID: mkID(uint32(i)), Symbol: fmt.Sprintf("C%03d", i%500),
-			PriceType: PriceLast, Direction: DirGTE, TargetPrice: 100,
-			ValidFrom: 1}
-		if err := e.Upsert(a); err != nil {
-			b.Fatal(err)
+	b.ReportAllocs()
+	i, loaded := 0, 0
+	for b.Loop() {
+		if i == loaded {
+			b.StopTimer()
+			e.Sync() // the previous batch's removals are not this one's load
+			for ; loaded < i+batch; loaded++ {
+				a := book[loaded%len(book)]
+				a.ID = mkID(uint32(loaded))
+				if err := e.Upsert(a); err != nil {
+					b.Fatal(err)
+				}
+			}
+			e.Sync()
+			b.StartTimer()
 		}
-	}
-	e.Sync()
-	b.ResetTimer()
-	b.StartTimer() // ResetTimer does not resume a timer paused by StopTimer
-	for i := 0; i < b.N; i++ {
 		if err := e.Cancel(mkID(uint32(i))); err != nil {
 			b.Fatal(err)
 		}
+		i++
 	}
-	b.StopTimer()
-	e.Sync()
 }
 
-// BenchmarkFireRemoval measures the fire path at scale: each tick crosses a
-// whole book, so ns/op ≈ per-fire cost (validity, CAS, trigger push) plus
-// amortized scan and the span's removal enqueue. The book is rebuilt in
-// rounds of fireBook alerts: a single book of b.N outgrows RAM, because the
-// framework ramps b.N until the timed ticks alone reach benchtime — the
-// faster a fire gets, the larger that book would be.
-func BenchmarkFireRemoval(b *testing.B) {
-	const fireBook = 1 << 20
+// BenchmarkSyncLatency measures the mutation queue's round trip on a quiet
+// engine: one upsert, then a Sync barrier.
+func BenchmarkSyncLatency(b *testing.B) {
+	book := opsBook()
 	e := New(benchCfg())
 	defer e.Close()
-	b.StopTimer()
-	b.ResetTimer()
-	for done := 0; done < b.N; {
-		n := min(fireBook, b.N-done)
-		for i := 0; i < n; i++ {
-			a := AlertSpec{ID: mkID(uint32(done + i)), Symbol: "FIRE",
-				PriceType: PriceLast, Direction: DirGTE, TargetPrice: 100,
-				ValidFrom: 1}
-			if err := e.Upsert(a); err != nil {
-				b.Fatal(err)
-			}
-		}
-		e.Sync()
-		b.StartTimer()
-		e.matchName("FIRE", &Tick{Last: 200, Present: 1 << uint(PriceLast),
-			TS: time.Now().UnixNano()})
-		b.StopTimer()
-		e.Sync() // the fired book is unindexed before the next round
-		done += n
-	}
-}
-
-// BenchmarkSyncLatency measures the mutation queue round-trip: one upsert
-// then a Sync barrier, per op.
-func BenchmarkSyncLatency(b *testing.B) {
-	e := New(DefaultConfig())
-	defer e.Close()
-	a := AlertSpec{ID: mkID(0), Symbol: "SYN", PriceType: PriceLast,
-		Direction: DirGTE, TargetPrice: 100, ValidFrom: 1}
-	if err := e.Upsert(a); err != nil {
-		b.Fatal(err)
-	}
-	e.Sync()
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		a.ID = mkID(uint32(i + 1))
-		a.TargetPrice = Price(100 + i%97)
+	i := 0
+	for b.Loop() {
+		a := book[i%len(book)]
+		a.ID = mkID(uint32(i))
+		i++
 		if err := e.Upsert(a); err != nil {
 			b.Fatal(err)
 		}
@@ -176,49 +133,56 @@ func BenchmarkSyncLatency(b *testing.B) {
 	}
 }
 
-// idleBook preloads 100k alerts over 500 symbols, none of which a tick at 500
-// crosses: what is left to time is the fixed cost every tick pays before it
-// reaches a tree.
-func idleBook(b *testing.B) (*Engine, []SymbolID, *Tick) {
-	const symbols, perSym = 500, 200
-	e := New(DefaultConfig())
-	sids := make([]SymbolID, symbols)
-	for sym := range sids {
-		name := fmt.Sprintf("S%03d", sym)
-		for i := 0; i < perSym; i++ {
-			a := AlertSpec{ID: mkID(uint32(sym*perSym + i)), Symbol: name, PriceType: PriceLast,
-				Direction: Direction(i & 1), TargetPrice: Price(1000 + i), ValidFrom: 1}
-			if a.Direction == DirLTE {
-				a.TargetPrice = Price(-i)
-			}
-			if err := e.Upsert(a); err != nil {
-				b.Fatal(err)
-			}
-		}
-		sids[sym], _ = e.Symbol(name)
+// idleBook loads the 100k book and returns, per symbol, a tick at the spot:
+// every GTE target is above it and every LTE target below, so it crosses
+// nothing and what is left to time is the fixed cost every tick pays before
+// it reaches a tree. The tick carries last only, or with full all four
+// price fields.
+func idleBook(b *testing.B, full bool) (*Engine, []SymbolID, []Tick) {
+	m := newMarket("uniform", 100_000)
+	m.ticks = 0
+	sc := m.generate(1)
+	e := sc.newEngine(b, 0)
+	ticks := make([]Tick, len(sc.syms))
+	present := uint8(1 << PriceLast)
+	if full {
+		present = TickAllPresent()
 	}
-	e.Sync()
-	return e, sids, &Tick{Last: 500, Present: 1 << uint(PriceLast), TS: 1 << 40}
+	for i, s := range sc.syms {
+		ticks[i] = Tick{Bid: s.spot, Ask: s.spot, Mid: s.spot, Last: s.spot, Present: present, TS: 2}
+	}
+	return e, sc.sids, ticks
 }
 
-// BenchmarkMatchIdle: a tick that crosses nothing, rotating over the symbols.
+// BenchmarkMatchIdle: a tick that crosses nothing, rotating over the
+// symbols, carrying last only or the full quote.
 func BenchmarkMatchIdle(b *testing.B) {
-	e, sids, tick := idleBook(b)
-	defer e.Close()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		e.Match(sids[i%len(sids)], tick)
+	for _, full := range []bool{false, true} {
+		name := "quotes=last"
+		if full {
+			name = "quotes=all"
+		}
+		b.Run(name, func(b *testing.B) {
+			e, sids, ticks := idleBook(b, full)
+			defer e.Close()
+			i := 0
+			for b.Loop() {
+				e.Match(sids[i], &ticks[i])
+				if i++; i == len(sids) {
+					i = 0
+				}
+			}
+		})
 	}
 }
 
 // BenchmarkMatchIdleSameSymbol: every goroutine ticks one symbol. ns/op
 // falls with cores only while the read path writes nothing shared.
 func BenchmarkMatchIdleSameSymbol(b *testing.B) {
-	e, sids, tick := idleBook(b)
+	e, sids, ticks := idleBook(b, false)
 	defer e.Close()
-	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		t := *tick
+		t := ticks[0]
 		for pb.Next() {
 			e.Match(sids[0], &t)
 		}
@@ -234,7 +198,7 @@ func BenchmarkFiredSpanRemoval(b *testing.B) {
 	const book = 1 << 20
 	for _, holes := range []bool{false, true} {
 		for _, k := range []int{1, 16, 1000, 100_000} {
-			name := fmt.Sprintf("k%d", k)
+			name := fmt.Sprintf("k=%d", k)
 			if holes {
 				if k < 1000 {
 					continue
@@ -242,14 +206,17 @@ func BenchmarkFiredSpanRemoval(b *testing.B) {
 				name += "/holes"
 			}
 			b.Run(name, func(b *testing.B) {
+				if testing.Short() {
+					b.Skip("1M-alert book; skipped by -short")
+				}
 				e := New(benchCfg())
 				defer e.Close()
 				spec := func(i int) AlertSpec {
-					return AlertSpec{ID: mkID(uint32(i)), Symbol: "SPAN", PriceType: PriceLast,
-						Direction: DirGTE, TargetPrice: Price(i), ValidFrom: 1}
+					return AlertSpec{ID: mkID(uint32(i)), Symbol: "BTCUSDT", PriceType: PriceLast,
+						Direction: DirGTE, TargetPrice: btcSpot + Price(i)*1_000_003, ValidFrom: 1}
 				}
 				paused := func(i int) bool { return holes && i%100 == 50 }
-				for i := 0; i < book; i++ {
+				for i := range book {
 					if err := e.Upsert(spec(i)); err != nil {
 						b.Fatal(err)
 					}
@@ -260,19 +227,17 @@ func BenchmarkFiredSpanRemoval(b *testing.B) {
 					}
 				}
 				e.Sync()
-				sid, _ := e.Symbol("SPAN")
-				tick := Tick{Last: Price(k - 1), Present: 1 << uint(PriceLast)}
+				sid, _ := e.Symbol("BTCUSDT")
+				tick := Tick{Last: spec(k - 1).TargetPrice, Present: 1 << PriceLast, TS: 2}
 				fired := 0
 				b.ReportAllocs()
-				b.StopTimer()
-				b.ResetTimer()
-				for n := 0; n < b.N; n++ {
-					tick.TS = time.Now().UnixNano()
+				for b.Loop() {
+					b.StopTimer()
 					e.Match(sid, &tick)
 					b.StartTimer()
 					e.Sync()
 					b.StopTimer()
-					for i := 0; i < k; i++ { // refill the span for the next round
+					for i := range k { // refill the span for the next round
 						if paused(i) {
 							continue
 						}
@@ -282,11 +247,12 @@ func BenchmarkFiredSpanRemoval(b *testing.B) {
 						}
 					}
 					e.Sync()
+					b.StartTimer()
 				}
 				if live := e.Stats().Live; live != book {
 					b.Fatalf("book drifted to %d alerts, want %d", live, book)
 				}
-				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(fired), "ns/alert")
+				b.ReportMetric(float64(b.Elapsed())/float64(fired), "ns/alert")
 			})
 		}
 	}
