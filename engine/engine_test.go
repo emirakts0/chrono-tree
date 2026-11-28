@@ -461,7 +461,7 @@ func TestSnapshotCopyIsolation(t *testing.T) {
 	ti := treeIndex(PriceBid, DirGTE)
 	s.trees[ti].Insert(entry{price: 425, id: AlertID{1}, meta: makeEntryMeta(1, 0, makeFlags(PriceBid, DirGTE))})
 	cp := s.copy()
-	cp.trees[ti] = *s.trees[ti].Copy() // the contract: own a tree before writing it
+	cp.trees[ti] = *s.trees[ti].Clone() // the contract: own a tree before writing it
 	cp.trees[ti].Insert(entry{price: 100, id: AlertID{2}, meta: makeEntryMeta(2, 0, makeFlags(PriceBid, DirGTE))})
 	if s.trees[ti].Len() != 1 || cp.trees[ti].Len() != 2 {
 		t.Fatalf("COW isolation broken: orig=%d copy=%d, want 1 and 2", s.trees[ti].Len(), cp.trees[ti].Len())
@@ -1739,7 +1739,7 @@ func TestNeverExpiringNotRegistered(t *testing.T) {
 // TestSnapshotPerTreeCOW pins per-tree copy-on-write: a mutation touching one
 // tree must republish a snapshot whose untouched trees remain scannable.
 // Behavioral pin only — the safety of any storage sharing scheme is decided
-// by btype's Copy/Release semantics, not by this test.
+// by btree's Clone/Release semantics, not by this test.
 func TestSnapshotPerTreeCOW(t *testing.T) {
 	e := New(DefaultConfig())
 	defer e.Close()
@@ -1903,7 +1903,7 @@ func TestSweepSkipsReplacedHandout(t *testing.T) {
 }
 
 // TestExpiryRegistryPointerTiebreak pins comparator uniqueness without gen:
-// two registrations at an identical absolute deadline must coexist — btype
+// two registrations at an identical absolute deadline must coexist — btree
 // Insert is a no-op on equal keys, so a field-based tie-break would silently
 // drop the second registration. (Since the flusher's removal pass eagerly
 // dergs fired/cancelled/replaced handouts, a stale entry can no longer
@@ -2043,8 +2043,9 @@ func TestFireDoesNotAdoptRecycledSlotOccupant(t *testing.T) {
 	if !fired {
 		t.Fatal("B failed to fire after the stale fire interleaving — slot bricked")
 	}
-	if s := e.Stats(); s.Live != 1 {
-		t.Fatalf("Live = %d, want 1", s.Live)
+	e.Sync() // B's removal is the flusher's; without the barrier Live races it
+	if s := e.Stats(); s.Live != 0 {
+		t.Fatalf("Live = %d, want 0", s.Live)
 	}
 }
 

@@ -141,8 +141,8 @@ func TestEdgeSetLifecycle(t *testing.T) {
 	wantIDs(t, "block x", firedIDs(e, "S", 200, 1, x), 1)
 	s1 := load()
 	setX := s1.edges(x, e.dimWidth)
-	if edge := setX[ti].Load(); edge != 201 {
-		t.Fatalf("edge = %d after a fully consumed scan, want 201", edge)
+	if edge := setX[ti].Load(); edge != 300 {
+		t.Fatalf("edge = %d after the scan, want 300 (the first target it did not reach)", edge)
 	}
 	if edge := s1.edges(y, e.dimWidth)[ti].Load(); edge != math.MinInt64 {
 		t.Fatalf("block y edge = %d, want untouched: blocks are independent", edge)
@@ -176,8 +176,8 @@ func TestEdgeSetLifecycle(t *testing.T) {
 	if edge := fresh[ti].Load(); edge != 150 {
 		t.Fatalf("fresh edge = %d, want 150", edge)
 	}
-	if edge := setX[ti].Load(); edge != 201 {
-		t.Fatalf("old snapshot's edge = %d, want 201", edge)
+	if edge := setX[ti].Load(); edge != 300 {
+		t.Fatalf("old snapshot's edge = %d, want 300", edge)
 	}
 	wantIDs(t, "behind edge", firedIDs(e, "S", 200, 3, x), 4)
 }

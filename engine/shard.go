@@ -4,7 +4,7 @@ import (
 	"math"
 	"sync/atomic"
 
-	"github.com/tidwall/btype"
+	"github.com/tidwall/btree/v2"
 )
 
 // treeIndex addresses the per-(priceType, direction) trees of a snapshot, so
@@ -99,7 +99,7 @@ func findBlock(blocks []blockEdges, dims [dimMax]uint16, width uint8) (int, bool
 // pointer it loaded and the GC reclaims the snapshot, with the tree nodes
 // only it reaches, once the last such scan returns.
 type snapshot struct {
-	trees [8]btype.Table[entry]
+	trees [8]btree.Table[entry]
 	// blocks holds one edgeSet per dims block that has entries, sorted by
 	// dims: a tick whose dims are absent matches nothing and skips all eight
 	// trees. Immutable once published; the flusher clones it before changing
@@ -113,15 +113,15 @@ func newSnapshot(width uint8) *snapshot {
 	s := &snapshot{}
 	cmp := makeEntryCompare(width)
 	for i := range s.trees {
-		s.trees[i] = *btype.NewTableOptions(btype.TableOptions[entry]{Compare: cmp})
+		s.trees[i] = *btree.NewTableOptions(btree.TableOptions[entry]{Compare: cmp})
 	}
 	return s
 }
 
 // copy returns the next snapshot's starting point: it shares every tree
-// header with s, so a tree must be swapped for its btype Copy before the
+// header with s, so a tree must be swapped for its btree Clone before the
 // first write (applyBatch does, per tree — a batch rarely touches more than
-// one of the eight). No copy is ever paired with a btype Release: node
+// one of the eight). No copy is ever paired with a btree Release: node
 // refcounts only decide "shared, copy before writing", every node a batch
 // touches is shared with the published snapshot anyway, and unreachable
 // nodes are the GC's.

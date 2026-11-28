@@ -7,14 +7,15 @@ sessions, and **±** is how much those sessions differed from one another
 within a run (`stddev-%`).
 
 ```
-go test ./engine -run '^$' -bench 'Replay|Churn|TickLatency' -benchtime=5x -count=3 -timeout 90m
+go test ./engine -run '^$' -bench 'Replay|Churn|TickLatency' -benchtime=5x -count=3 -timeout 240m
 go test ./engine -run '^$' -bench 'Burst'      -benchtime=50x    -count=3
 go test ./engine -run '^$' -bench 'Activation' -benchtime=50000x -count=3
 go test ./engine -run '^$' -bench 'Memory'     -benchtime=3x     -count=3
-go test ./engine -run '^$' -bench 'Upsert|Cancel|SyncLatency|MatchIdle|FiredSpanRemoval' -benchmem -count=3
+go test ./engine -run '^$' -bench 'Upsert|Cancel|SyncLatency|MatchIdle|FiredSpanRemoval|MutQ' -benchmem -count=3
 ```
 
-`-short` skips books over 200k alerts. Do not pass `-cpu`: with `b.Loop`,
+`-short` skips books over 200k alerts; the 5M book peaks at about 5 GB
+resident. Do not pass `-cpu`: with `b.Loop`,
 go1.27's `testing` measures the first entry of a `-cpu` list at the GOMAXPROCS
 left over from before and prints it under that entry's name. `Replay` and
 `Churn` pin GOMAXPROCS themselves, as `procs=N` sub-benchmarks.
@@ -53,26 +54,28 @@ flusher and the trigger consumer.
 
 | Book | fires/tick | 1 proc | 4 procs | 12 procs |
 |---|---:|---:|---:|---:|
-| uniform, 100k alerts | 0.015 | 86 ±4% | 26 ±10% | 13 ±12% |
-| uniform, 1M | 0.148 | 206 ±9% | 38 ±4% | 21 ±8% |
-| dims, 100k | 0.015 | 177 ±1% | 46 ±2% | 23 ±2% |
-| dims, 1M | 0.144 | 617 ±7% | 113 ±7% | 52 ±10% |
-| skewed, 1M | 0.139 | 113 ±8% | 31 ±15% | 15 ±12% |
-| hot, 1M | 0.154 | 95 ±7% | 21 ±2% | 12 ±10% |
+| uniform, 100k alerts | 0.015 | 46 ±7% | 11 ±4% | 5.9 ±1% |
+| uniform, 1M | 0.148 | 119 ±1% | 27 ±1% | 16 ±5% |
+| uniform, 5M | 0.741 | 317 ±2% | 69 ±1% | 37 ±1% |
+| dims, 100k | 0.015 | 99 ±1% | 24 ±3% | 11 ±1% |
+| dims, 1M | 0.144 | 306 ±2% | 55 ±1% | 29 ±4% |
+| skewed, 1M | 0.139 | 93 ±6% | 20 ±1% | 11 ±1% |
+| hot, 1M | 0.154 | 75 ±6% | 17 ±2% | 11 ±1% |
 
 `feed-ns/tick`, printed beside each result, is the benchmark's own share: the
 same loop with `Match` replaced by a function that only reads the tick. It is
-4–6 ns on one proc and 2–3 ns on four or twelve.
+about 4 ns on one proc and 2 ns on four or twelve.
 
 What a tick costs depends on what it does. On the uniform 100k book, fed from
-one goroutine: 96.5% of ticks cross nothing (about 25 ns, see `MatchIdle`),
-2.4% set a new session high or low and scan without finding a live target
-(about 0.6 µs — one scan per quote field), and 1.1% fire (about 1.2 µs). The
-rest of the one-proc figure is the flusher unindexing each fire on the same
-core.
+one goroutine, 98.9% of ticks reach no target and end at the edge check
+(15–21 ns, see `MatchIdle`), and 1.1% fire, at about 0.8 µs each. A scan
+that fires nothing is under 0.02% of ticks: the edge sits on the nearest
+unfired target, so a new session high or low that reaches none walks no
+tree. The rest of the one-proc figure is the flusher unindexing each fire on
+the same core.
 
-The 5M uniform book (`Replay/uniform/alerts=5M`) was not run: it needs more
-free memory than this machine had.
+On the 5M book a tick fires 0.74 alerts on average, five times the 1M book:
+most of its cost is firing and unindexing, not finding.
 
 ## Churn — ticks while alerts are added and cancelled
 
@@ -82,12 +85,13 @@ upserts, half cancels).
 
 | Target rate | reached, 1 / 4 / 12 procs | 1 proc | 4 procs | 12 procs |
 |---|---:|---:|---:|---:|
-| none (Replay) | — | 206 ±9% | 38 ±4% | 21 ±8% |
-| 100k mutations/s | 100k / 98k / 99k | 170 ±6% | 35 ±5% | 19 ±13% |
-| 1M mutations/s | 974k / 757k / 744k | 195 ±11% | 35 ±5% | 19 ±5% |
+| none (Replay) | — | 119 ±1% | 27 ±1% | 16 ±5% |
+| 100k mutations/s | 100k / 99k / 98k | 129 ±5% | 28 ±1% | 16 ±5% |
+| 1M mutations/s | 925k / 765k / 691k | 152 ±9% | 29 ±3% | 18 ±4% |
 
-Churn at these rates does not show in `ns/tick`: the differences from the
-static book are inside the run-to-run spread.
+On one proc the flusher applies the mutations on the feed's own core: +9% at
+100k mutations per second, +28% at 0.9M. On four or twelve the difference
+from the static book is 2 ns or less.
 
 ## TickLatency — one tick, timed
 
@@ -97,11 +101,11 @@ read, 30 ns here (`clock-ns`), and the clock moves in 10 ns steps.
 
 | Book | min | p50 | p99 | p99.9 | max | ns/fire |
 |---|---:|---:|---:|---:|---:|---:|
-| uniform, 100k | 40 ns | 50 ns | 0.70 µs | 2.2 µs | 69 µs | 715 |
-| uniform, 1M | 40 ns | 50 ns | 2.2 µs | 5.1 µs | 0.48 ms | 432 |
-| skewed, 1M | 40 ns | 50 ns | 1.6 µs | 5.8 µs | 0.20 ms | 289 |
-| hot, 1M | 40 ns | 50 ns | 0.78 µs | 6.4 µs | 0.13 ms | 179 |
-| uniform, 1M, 100k mutations/s | 40 ns | 60 ns | 2.4 µs | 5.6 µs | 0.46 ms | 478 |
+| uniform, 100k | 40 ns | 50 ns | 0.42 µs | 1.6 µs | 0.10 ms | 599 |
+| uniform, 1M | 40 ns | 50 ns | 2.0 µs | 4.9 µs | 0.82 ms | 379 |
+| skewed, 1M | 40 ns | 50 ns | 1.2 µs | 5.8 µs | 0.13 ms | 264 |
+| hot, 1M | 40 ns | 50 ns | 0.16 µs | 6.3 µs | 0.12 ms | 159 |
+| uniform, 1M, 100k mutations/s | 40 ns | 50 ns | 2.0 µs | 5.2 µs | 0.80 ms | 413 |
 
 `ns/fire` is the time spent in the ticks that fired, per alert fired — the
 scan, the CAS and the trigger push. It falls as a tick fires more alerts at
@@ -112,11 +116,11 @@ From a tick's arrival to its trigger in the hands of a consumer parked on
 
 | Book | min | p50 | p99 | p99.9 | max |
 |---|---:|---:|---:|---:|---:|
-| uniform, 100k | 0.36 µs | 38 µs | 119 µs | 129 µs | 0.84 ms |
-| uniform, 1M | 0.37 µs | 36 µs | 123 µs | 1.9 ms | 3.4 ms |
-| skewed, 1M | 0.35 µs | 38 µs | 107 µs | 0.52 ms | 1.1 ms |
-| hot, 1M | 0.35 µs | 43 µs | 102 µs | 0.15 ms | 0.82 ms |
-| uniform, 1M, 100k mutations/s | 0.40 µs | 35 µs | 107 µs | 2.2 ms | 3.6 ms |
+| uniform, 100k | 0.34 µs | 37 µs | 117 µs | 123 µs | 0.17 ms |
+| uniform, 1M | 0.42 µs | 35 µs | 88 µs | 2.1 ms | 4.6 ms |
+| skewed, 1M | 0.40 µs | 38 µs | 100 µs | 0.18 ms | 0.67 ms |
+| hot, 1M | 0.42 µs | 43 µs | 111 µs | 0.88 ms | 2.0 ms |
+| uniform, 1M, 100k mutations/s | 0.39 µs | 34 µs | 104 µs | 1.5 ms | 2.8 ms |
 
 The median is the Go scheduler waking a parked goroutine on another core,
 not the queue: a consumer that is already draining sees the minimum.
@@ -128,9 +132,9 @@ A sudden move on one symbol: a single tick jumps over the nearest alerts of a
 
 | Alerts fired | the `Match` call | fire, per alert | delivered, per alert | unindexed, per alert |
 |---|---:|---:|---:|---:|
-| 1k | 30 µs | 30 ns | 74 ns | 202 ns |
-| 10k | 0.30 ms | 30 ns | 34 ns | 166 ns |
-| 100k | 3.3 ms | 33 ns | 34 ns | 221 ns |
+| 1k | 31 µs | 31 ns | 74 ns | 207 ns |
+| 10k | 0.29 ms | 29 ns | 33 ns | 163 ns |
+| 100k | 3.3 ms | 33 ns | 33 ns | 217 ns |
 
 Fire is the `Match` call divided by the alerts it fired. Delivered runs from
 the tick's arrival to the consumer popping the last trigger. Unindexed runs
@@ -145,8 +149,8 @@ tape and 100k mutations per second ahead of the new alert in the queue.
 
 | | min | p50 | p99 | p99.9 | max |
 |---|---:|---:|---:|---:|---:|
-| idle | 2.8 µs | 5.4 µs | 16 µs | 38 µs | 0.35 ms |
-| load | 3.6 µs | 18 µs | 0.42 ms | 1.3 ms | 128 ms |
+| idle | 3.1 µs | 5.4 µs | 15 µs | 29 µs | 0.40 ms |
+| load | 3.8 µs | 17 µs | 0.41 ms | 1.1 ms | 131 ms |
 
 ## Memory — what a resting alert costs
 
@@ -158,21 +162,28 @@ fragmentation, GC metadata and the mutation queue's recycled chunks (up to
 
 | Book | heap B/alert | held B/alert | bulk load |
 |---|---:|---:|---:|
-| 100k alerts | 446 | 599 | 2.0 µs/alert |
-| 100k, every alert expiring | 482 | 617 | 2.1 µs/alert |
-| 1M alerts | 261 | 337 | 3.1 µs/alert |
-| 1M, every alert expiring | 299 | 377 | 3.2 µs/alert |
+| 100k alerts | 446 | 600 | 2.0 µs/alert |
+| 100k, every alert expiring | 482 | 616 | 2.1 µs/alert |
+| 1M alerts | 261 | 335 | 2.9 µs/alert |
+| 1M, every alert expiring | 299 | 378 | 3.0 µs/alert |
+| 5M alerts | 215 | 269 | 4.6 µs/alert |
+| 5M, every alert expiring | 254 | 307 | 4.6 µs/alert |
 
-The 100k book costs more per alert because it is spread thin: 500 symbols
-with eight trees each leaves about 25 alerts per tree.
+The smaller books cost more per alert because they are spread thin: 500
+symbols with eight trees each leaves about 25 alerts per tree at 100k, 250
+at 1M and 1250 at 5M, and a tree's fixed cost is shared by fewer alerts.
 
 ## Tick overhead (a tick that crosses nothing; 100k alerts, 500 symbols)
 
 | Benchmark | ns/op | |
 |---|---:|---|
-| MatchIdle/quotes=last | 16 | one goroutine, rotating over the symbols, last only |
+| MatchIdle/quotes=last | 15 | one goroutine, rotating over the symbols, last only |
 | MatchIdle/quotes=all | 21 | the same, carrying bid, ask, mid and last |
-| MatchIdleSameSymbol | 4 | 12 goroutines ticking one symbol |
+| MatchIdleSameSymbol | 3 | 12 goroutines ticking one symbol |
+
+`quotes=all` came out between 21 and 27 ns across builds with identical
+`Match` machine code: at this size the figure moves with where the linker
+places the loop.
 
 A tick loads the snapshot pointer and nothing else, takes a resolved symbol
 id instead of hashing a string, and never calls into a scan when it crosses
@@ -190,10 +201,10 @@ span: the fired entries form runs of 99 instead of one.
 |---|---:|---:|---:|
 | k=1 | 11 µs | — | 21 KB |
 | k=16 | 13 µs | — | 22 KB |
-| k=1000 | 161 µs | 161 | 77 KB |
-| k=100000 | 21.9 ms | 219 | 6.8 MB |
-| k=1000/holes | 186 µs | 188 | 157 KB |
-| k=100000/holes | 24.2 ms | 244 | 14.1 MB |
+| k=1000 | 155 µs | 155 | 86 KB |
+| k=100000 | 21.5 ms | 215 | 7.4 MB |
+| k=1000/holes | 192 µs | 194 | 165 KB |
+| k=100000/holes | 24.6 ms | 249 | 14.6 MB |
 
 Each run of consecutive fired entries leaves in one range delete, which drops
 whole nodes instead of copying and emptying them, and retired slots are
@@ -207,25 +218,26 @@ length.
 
 | Benchmark | ns/op | B/op | allocs/op |
 |---|---:|---:|---:|
-| Upsert | 566 | 1429 | 1 |
-| UpsertReplace | 493 | 1453 | 1 |
-| UpsertParallel | 647 | 1516 | 1 |
-| Cancel | 295 | 700 | 0 |
-| SyncLatency | 4882 | 8339 | 8 |
+| Upsert | 512 | 1450 | 1 |
+| UpsertReplace | 464 | 1476 | 1 |
+| UpsertParallel | 624 | 1553 | 1 |
+| Cancel | 289 | 799 | 0 |
+| SyncLatency | 4491 | 8458 | 8 |
 
 UpsertParallel serializes on the single engine mutex: 12 goroutines reach
-about 1.5M inserts/s together, one reaches about 1.8M. `B/op` is mostly the
+about 1.6M inserts/s together, one reaches about 2.0M. `B/op` is mostly the
 flusher's copy-on-write garbage, which the benchmark's window catches.
 
 ## Mutation queue
 
-Not re-run with the rest; figures from the previous measurement.
+The engine's queue (a mutex over recycled chunks) against a channel and an
+unbounded lock-free MPSC queue, one producer or four contending.
 
 | Benchmark | ns/op | B/op | allocs/op |
 |---|---:|---:|---:|
-| MutQMutex | 18 | 0 | 0 |
-| MutQMutexContended | 36 | 0 | 0 |
-| MutQChan | 61 | 0 | 0 |
-| MutQChanContended | 72 | 0 | 0 |
-| MutQUMPSC | 73 | 0 | 0 |
-| MutQUMPSCContended | 84 | 62 | 0 |
+| MutQMutex | 17 | 0 | 0 |
+| MutQMutexContended | 32 | 0 | 0 |
+| MutQChan | 59 | 0 | 0 |
+| MutQChanContended | 70 | 0 | 0 |
+| MutQUMPSC | 76 | 0 | 0 |
+| MutQUMPSCContended | 86 | 65 | 0 |

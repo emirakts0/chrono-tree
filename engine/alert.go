@@ -48,7 +48,7 @@ const (
 	StatusExpired
 )
 
-// entry is the hot-path alert record, stored by value inside btype.Table.
+// entry is the hot-path alert record, stored by value inside btree.Table.
 // Field order keeps the record at exactly one cache line (TestEntrySize);
 // dims is sentinel-padded past the engine width.
 type entry struct {
@@ -103,7 +103,7 @@ func makeFlags(pt PriceType, dir Direction) uint8 {
 }
 
 // makeEntryCompare returns the comparator specialized to the engine's dim
-// width. btype pivots use the full comparator, so boundary probes must be
+// width. btree pivots use the full comparator, so boundary probes must be
 // dims- and id-aware: AlertID{} sorts before every real UUID (for Ascend),
 // the all-ones-id probe with the max-idx sentinel sorts after every real
 // entry (for Descend).

@@ -88,7 +88,14 @@ func (e *Engine) Match(sid SymbolID, t *Tick) {
 
 // scanGTE fires every live target at or below price: it descends from the
 // tick price to the tree's edge, below which everything is already consumed.
+// The new edge is the first target the tick did not reach, or the lowest one
+// the scan left live, so later ticks scan only once the price gets there.
 // One removal covering the fired span is queued per scan, not per fire.
+//
+// The walk runs from the tick's own price towards the edge, not the other
+// way: concurrent scans of one tree then start apart and mostly read each
+// other's fires. Started together at the edge they would contend for every
+// slot in turn (+40% ns/tick on a hot symbol at 12 feeds).
 func (e *Engine) scanGTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceType,
 	dims [dimMax]uint16, price Price, ts int64) {
 	ti := treeIndex(pt, DirGTE)
@@ -97,18 +104,25 @@ func (e *Engine) scanGTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceT
 	if price < floor {
 		return
 	}
-	// The new edge: the lowest live target seen, or just past the tick price
-	// when the whole range turned out consumed.
-	next := price
-	if price < math.MaxInt64 {
-		next = price + 1
+	tree := &snap.trees[ti]
+	top := entryKeyMax(dims, price) // sorts after every entry at price
+	// One keyed descent finds where the tick's price falls; the entry past
+	// it and the walk back from it then go by position, which costs no
+	// comparisons.
+	at, found := tree.IndexOf(top)
+	if found {
+		at++ // unreachable for a real id, but never skip an entry
+	}
+	next := Price(math.MaxInt64) // the block holds nothing past the tick
+	if en, ok := tree.LookupAt(at); ok && (e.dimWidth == 0 || en.dims == dims) {
+		next = en.price
 	}
 	var lo entry // fired span: from lo through price hi, in tree order
 	var hi Price
 	fired := false
 	var out [triggerBatch]Trigger // this scan's fires, handed over a batch at a time
 	n := 0
-	for en := range snap.trees[ti].Descend(entryKeyMax(dims, price)) {
+	for en := range tree.DescendAt(at - 1) {
 		if en.price < floor || (e.dimWidth > 0 && en.dims != dims) {
 			break
 		}
@@ -137,7 +151,8 @@ func (e *Engine) scanGTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceT
 }
 
 // scanLTE mirrors scanGTE: it ascends from the tick price to the edge, above
-// which everything is already consumed.
+// which everything is already consumed, and the new edge is the first target
+// below the tick.
 func (e *Engine) scanLTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceType,
 	dims [dimMax]uint16, price Price, ts int64) {
 	ti := treeIndex(pt, DirLTE)
@@ -146,16 +161,19 @@ func (e *Engine) scanLTE(sid SymbolID, snap *snapshot, edges *edgeSet, pt PriceT
 	if price > ceil {
 		return
 	}
-	next := price
-	if price > math.MinInt64 {
-		next = price - 1
+	tree := &snap.trees[ti]
+	bottom := entryKey(dims, price) // sorts before every entry at price
+	at, _ := tree.IndexOf(bottom)
+	next := Price(math.MinInt64)
+	if en, ok := tree.LookupAt(at - 1); ok && (e.dimWidth == 0 || en.dims == dims) {
+		next = en.price
 	}
 	var lo entry
 	var hi Price
 	fired := false
 	var out [triggerBatch]Trigger
 	n := 0
-	for en := range snap.trees[ti].Ascend(entryKey(dims, price)) {
+	for en := range tree.AscendAt(at) {
 		if en.price > ceil || (e.dimWidth > 0 && en.dims != dims) {
 			break
 		}

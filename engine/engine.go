@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/tidwall/btype"
+	"github.com/tidwall/btree/v2"
 )
 
 // Sentinel errors returned by the control plane.
@@ -160,7 +160,7 @@ type Engine struct {
 	dueBuf    []expEntry          // reaper-owned sweep scratch
 	expLen    atomic.Int64        // reaper-written gauge of expiry.Len(); race-free test/diag view
 	triggers  *TriggerQueue
-	expiry    btype.Table[expEntry] // owned by the reaper only
+	expiry    btree.Table[expEntry] // owned by the reaper only
 	refBuf    []refClean            // flusher-owned: per-batch refs-cleanup scratch
 	parkBuf   []uint32              // flusher-owned: slots retired by the batch
 	runBuf    []firedRun            // flusher-owned: one fired span's runs

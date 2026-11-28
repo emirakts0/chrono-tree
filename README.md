@@ -14,17 +14,18 @@
 <div align="center">
 
 [![Go](https://img.shields.io/badge/Go-00ADD8?logo=go&logoColor=white)](https://go.dev)
-[![btype](https://img.shields.io/badge/B--Tree-tidwall%2Fbtype-CA2159)](https://github.com/tidwall/btype)
+[![btree](https://img.shields.io/badge/B--Tree-tidwall%2Fbtree%20v2-CA2159)](https://github.com/tidwall/btree)
 
 </div>
 
 ## Overview
 
-> chrono-tree is a pure Go engine library that holds millions live price alerts
-> and evaluates them against a continuous tick stream. The hot path never
-> allocates and never blocks: a tick descends two B-trees for its symbol,
-> touches only entries in range, and fires winners through a single CAS.
-> Alerts are terminal once triggered — one alert, one trigger.
+> chrono-tree is a pure Go engine library that holds millions of live price
+> alerts and evaluates them against a continuous tick stream. The hot path
+> never allocates and never blocks: a tick compares its prices to the nearest
+> unfired targets of its symbol, walks a B-tree only when it reaches one,
+> and fires winners through a single CAS. Alerts are terminal once triggered —
+> one alert, one trigger.
 
 ## Features
 
@@ -45,17 +46,18 @@ flowchart LR
         direction TB
         IN["Symbol id<br/>resolved once · Symbol()"]
         SNAP["Snapshot Load<br/>atomic.Pointer · read-only"]
-        TREES["8 B-Trees per symbol<br/>4 price types × 2 directions<br/>key: (dims, price, id, idx)<br/>GTE descends · LTE ascends"]
+        EDGE["Edge Check<br/>nearest unfired target per tree<br/>2 compares per quote field<br/>most ticks end here"]
+        TREES["8 B-Trees per symbol<br/>4 price types × 2 directions<br/>key: (dims, price, id, handout)<br/>scan: tick price → edge"]
         CAS["Exactly-Once Gate<br/>validity window → CAS<br/>ACTIVE → TRIGGERED"]
-        RING["Trigger Queue<br/>bounded · drop-and-count"]
-        IN --> SNAP --> TREES --> CAS --> RING
+        RING["Trigger Ring<br/>lock-free · bounded<br/>batched push · drop-and-count"]
+        IN --> SNAP --> EDGE --> TREES --> CAS --> RING
     end
 
     subgraph CP["CONTROL PLANE · single writer"]
         direction TB
-        API["Upsert / Cancel /<br/>Pause / Sync"]
+        API["Upsert / Cancel /<br/>SetStatus / Sync"]
         MQ["Mutation Queue<br/>lossless · unbounded<br/>chunked MPSC<br/>chunk pool ≤ 64"]
-        FL["Flusher<br/>COW clone · atomic publish"]
+        FL["Flusher<br/>COW clone · range delete<br/>atomic publish"]
         API --> MQ --> FL
     end
 
@@ -66,12 +68,12 @@ flowchart LR
         EXQ --> RP
     end
 
-    OUT["Consumer<br/>Pop / PopBatch / C"]
+    OUT["Consumer<br/>Pop / PopBatch / Ready"]
 
     T -- "Match(sid, tick)" --> IN
     RING --> OUT
     FL -. "atomic publish" .-> SNAP
-    CAS -. "removal (applied by flusher)" .-> MQ
+    CAS -. "fired span (one removal per scan)" .-> MQ
     RP -. "expiry removals" .-> MQ
     API -. "register / dereg (expQ)" .-> EXQ
     FL -. "deregs (expQ)" .-> EXQ
@@ -83,7 +85,7 @@ flowchart LR
     classDef comp fill:#ffffff,stroke:#111,stroke-width:1px,color:#111
 
     class T input
-    class IN,SNAP,TREES,CAS,RING data
+    class IN,SNAP,EDGE,TREES,CAS,RING data
     class API,MQ,FL control
     class EXQ,RP house
     class OUT comp
@@ -96,9 +98,9 @@ flowchart LR
 One package, no network, no I/O — everything follows one decision:
 **readers never mutate the index.**
 
-- **Index** — each alert is a ~64-byte, pointer-free record stored *by value*
-  in a [`tidwall/btype`](https://github.com/tidwall/btype) table keyed by
-  `(dims, price, id)`, with the slot handout (`idx`) as identity tie-break:
+- **Index** — each alert is a 64-byte, pointer-free record stored *by value*
+  in a [`tidwall/btree`](https://github.com/tidwall/btree) v2 table keyed by
+  `(dims, price, id)`, with the slot handout as identity tie-break:
   a delayed removal of a fired handout can never delete a same-key
   replacement's record. 8 tables per symbol (4 price types × 2 directions),
   so every visited entry qualifies by construction.
@@ -109,12 +111,20 @@ One package, no network, no I/O — everything follows one decision:
   scans holding it return, so ticks on one symbol scale across cores and
   `Close` never waits on `Match`. Firing cannot mutate a snapshot: the
   CAS flips a status slot, and one queued removal per scan hands the fired
-  span to the flusher. Until it lands, a per-snapshot edge marks how far each
-  tree is already consumed, so later ticks skip the fired backlog instead of
-  re-walking it. The flusher cuts each run of consecutive fired entries out
-  of the tree with one range delete — a burst's cleanup drops whole nodes
-  instead of copying and emptying them. Upserts gate, intern, enqueue, and publish under one lock —
-  a removal never overtakes the insert it targets.
+  span to the flusher. The flusher cuts each run of consecutive fired entries
+  out of the tree with one range delete — a burst's cleanup drops whole nodes
+  instead of copying and emptying them. Upserts gate, intern, enqueue, and
+  publish under one lock — a removal never overtakes the insert it targets.
+- **Edges** — every tree carries an edge: the nearest target no tick has
+  consumed yet. A tick that has not reached it touches no tree — two compares
+  per quote field. One that has finds its price in the tree with a single
+  keyed descent, walks back to the edge by position firing what is live, and
+  moves the edge to the first target it did not reach, so neither the fired
+  backlog still awaiting the flusher nor the empty stretch up to the next
+  target is ever walked again. Scans run from the tick's price towards the
+  edge, so concurrent scans of one tree start apart instead of contending
+  for the same alerts in step. An insert pulls the edge back over the new
+  target.
 - **Delivery** — winners land on a bounded lock-free ring (`Pop` / `PopBatch`,
   parking on `Ready`); a scan hands over its fires a batch at a time, so a
   burst costs one shared write per batch instead of one per fire. A slow
@@ -132,11 +142,11 @@ delivery, match dims — live in **[examples.md](examples.md)**.
 ## Benchmarks
 
 ```
-go test ./engine -run '^$' -bench 'Replay|Churn|TickLatency' -benchtime=5x -count=3 -timeout 90m
+go test ./engine -run '^$' -bench 'Replay|Churn|TickLatency' -benchtime=5x -count=3 -timeout 240m
 go test ./engine -run '^$' -bench 'Burst' -benchtime=50x -count=3
 go test ./engine -run '^$' -bench 'Activation' -benchtime=50000x -count=3
 go test ./engine -run '^$' -bench 'Memory' -benchtime=3x -count=3
-go test ./engine -run '^$' -bench 'Upsert|Cancel|SyncLatency|MatchIdle|FiredSpanRemoval' -benchmem -count=3
+go test ./engine -run '^$' -bench 'Upsert|Cancel|SyncLatency|MatchIdle|FiredSpanRemoval|MutQ' -benchmem -count=3
 ```
 
 AMD Ryzen 5 5600H (6 cores / 12 threads; 12 procs is SMT), Linux/amd64,
@@ -156,28 +166,29 @@ cores (± is the session-to-session deviation):
 
 | book | 1 proc | 4 procs | 12 procs |
 |---|---:|---:|---:|
-| 100k alerts | 86 ±4% | 26 ±10% | **13 ±12%** |
-| 1M alerts | 206 ±9% | 38 ±4% | **21 ±8%** |
-| 1M, two match dims | 617 ±7% | 113 ±7% | **52 ±10%** |
-| 1M, a few popular symbols | 113 ±8% | 31 ±15% | **15 ±12%** |
-| 1M, 90% on one symbol | 95 ±7% | 21 ±2% | **12 ±10%** |
-| 1M, 0.75–1M adds and cancels per second | 195 ±11% | 35 ±5% | **19 ±5%** |
+| 100k alerts | 46 ±7% | 11 ±4% | **5.9 ±1%** |
+| 1M alerts | 119 ±1% | 27 ±1% | **16 ±5%** |
+| 5M alerts | 317 ±2% | 69 ±1% | **37 ±1%** |
+| 1M, two match dims | 306 ±2% | 55 ±1% | **29 ±4%** |
+| 1M, a few popular symbols | 93 ±6% | 20 ±1% | **11 ±1%** |
+| 1M, 90% on one symbol | 75 ±6% | 17 ±2% | **11 ±1%** |
+| 1M, 0.7–0.9M adds and cancels per second | 152 ±9% | 29 ±3% | **18 ±4%** |
 
 One tick and what follows it, on the 1M book:
 
 | | p50 | p99 | p99.9 | worst |
 |---|---:|---:|---:|---:|
-| a `Match` call (includes a 30 ns clock read) | 50 ns | 2.2 µs | 5.1 µs | 0.48 ms |
-| tick to trigger, consumer parked on `Ready` | 36 µs | 123 µs | 1.9 ms | 3.4 ms |
-| `Upsert` to matchable, quiet engine | 5.4 µs | 16 µs | 38 µs | 0.35 ms |
-| `Upsert` to matchable, under tick and churn load | 18 µs | 0.42 ms | 1.3 ms | 128 ms |
+| a `Match` call (includes a 30 ns clock read) | 50 ns | 2.0 µs | 4.9 µs | 0.82 ms |
+| tick to trigger, consumer parked on `Ready` | 35 µs | 88 µs | 2.1 ms | 4.6 ms |
+| `Upsert` to matchable, quiet engine | 5.4 µs | 15 µs | 29 µs | 0.40 ms |
+| `Upsert` to matchable, under tick and churn load | 17 µs | 0.41 ms | 1.1 ms | 131 ms |
 
-- **A tick that crosses nothing** costs 16 ns (21 ns carrying all four quote
-  fields).
-- **A fire** costs 30–33 ns per alert when one tick fires 1k–100k of them, and
-  166–221 ns more for the flusher to unindex it.
+- **A tick that reaches no target** costs 15 ns (21 ns carrying all four
+  quote fields) — 98.9% of the ticks on the 100k book.
+- **A fire** costs 29–33 ns per alert when one tick fires 1k–100k of them, and
+  163–217 ns more for the flusher to unindex it.
 - **A resting alert** costs 261 bytes of heap on the 1M book (299 with a
-  deadline).
+  deadline), 215 on the 5M book.
 
 ---
 

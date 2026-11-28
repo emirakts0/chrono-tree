@@ -407,7 +407,7 @@ func footprint() (heap, held int64) {
 // chunks. ns/op is the bulk load. The expiring variant gives every alert a
 // deadline, and so an entry in the reaper's expiry table.
 func BenchmarkMemory(b *testing.B) {
-	for _, alerts := range []int{100_000, 1_000_000} {
+	for _, alerts := range []int{100_000, 1_000_000, 5_000_000} {
 		for _, expiring := range []bool{false, true} {
 			name := "alerts=" + si(alerts)
 			if expiring {

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/tidwall/btype"
+	"github.com/tidwall/btree/v2"
 )
 
 type confItem struct {
@@ -30,11 +30,11 @@ func confCompare(a, b confItem) int {
 	return 0
 }
 
-func newConfTable() *btype.Table[confItem] {
-	return btype.NewTableOptions(btype.TableOptions[confItem]{Compare: confCompare})
+func newConfTable() *btree.Table[confItem] {
+	return btree.NewTableOptions(btree.TableOptions[confItem]{Compare: confCompare})
 }
 
-func TestBtypeConformance(t *testing.T) {
+func TestBtreeConformance(t *testing.T) {
 	tbl := newConfTable()
 	items := []confItem{{10, 1}, {5, 2}, {20, 3}, {10, 0}, {20, 4}}
 	for _, it := range items {
@@ -80,9 +80,9 @@ func TestBtypeConformance(t *testing.T) {
 		t.Fatalf("Len after delete = %d, want 4", got)
 	}
 
-	// Copy is COW: mutating the copy must not affect the original.
+	// Clone is COW: mutating the copy must not affect the original.
 	cp := newConfTable()
-	*cp = *tbl.Copy()
+	*cp = *tbl.Clone()
 	cp.Insert(confItem{99, 9})
 	if tbl.Len() != 4 || cp.Len() != 5 {
 		t.Fatalf("COW isolation broken: orig=%d copy=%d, want 4 and 5", tbl.Len(), cp.Len())
@@ -91,11 +91,11 @@ func TestBtypeConformance(t *testing.T) {
 	cp.Release()
 }
 
-// TestBtypeDeleteRangeConformance pins what the flusher's run delete relies
-// on: IndexOf + DeleteRangeAt on a COW copy removes exactly count items from
+// TestBtreeDrainConformance pins what the flusher's run delete relies
+// on: IndexOf + DrainAt on a COW copy removes exactly count items from
 // that position, leaves the tree searchable by key and by index, and never
 // touches the tree it was copied from. Sizes reach three levels of fanout 64.
-func TestBtypeDeleteRangeConformance(t *testing.T) {
+func TestBtreeDrainConformance(t *testing.T) {
 	rng := rand.New(rand.NewSource(11))
 	for _, size := range []int{1, 2, 63, 64, 200, 5000, 300_000} {
 		orig := newConfTable()
@@ -112,7 +112,7 @@ func TestBtypeDeleteRangeConformance(t *testing.T) {
 		}
 		for r := 0; r < rounds; r++ {
 			cp := newConfTable()
-			*cp = *orig.Copy()
+			*cp = *orig.Clone()
 			want := slices.Clone(ref)
 			// Several cuts on one copy: later ones run on already-rebalanced
 			// nodes, as a batch with more than one span does.
@@ -126,7 +126,7 @@ func TestBtypeDeleteRangeConformance(t *testing.T) {
 				if !ok || idx != at {
 					t.Fatalf("size %d: IndexOf = %d,%v, want %d", size, idx, ok, at)
 				}
-				cp.DeleteRangeAtOptions(idx, n, btype.DeleteRangeOptions{NoReturn: true})
+				cp.DrainAtOptions(idx, n, btree.DrainOptions{NoReturn: true})
 				want = slices.Delete(want, at, at+n)
 				if cp.Len() != len(want) {
 					t.Fatalf("size %d: Len = %d after cutting %d at %d, want %d", size, cp.Len(), n, at, len(want))
@@ -143,7 +143,7 @@ func TestBtypeDeleteRangeConformance(t *testing.T) {
 				if idx, ok := cp.IndexOf(want[i]); !ok || idx != i {
 					t.Fatalf("size %d: IndexOf(%v) = %d,%v after cut, want %d", size, want[i], idx, ok, i)
 				}
-				if it, ok := cp.GetAt(i); !ok || it != want[i] {
+				if it, ok := cp.LookupAt(i); !ok || it != want[i] {
 					t.Fatalf("size %d: GetAt(%d) = %v,%v, want %v", size, i, it, ok, want[i])
 				}
 			}
@@ -155,5 +155,61 @@ func TestBtypeDeleteRangeConformance(t *testing.T) {
 		if got := slices.Collect(orig.All()); !slices.Equal(got, ref) {
 			t.Fatalf("size %d: range deletes on copies changed the original", size)
 		}
+	}
+}
+
+// TestBtreePositionConformance pins what a scan relies on: IndexOf of an
+// absent key is its rank (how many items sort before it), LookupAt is false
+// outside the table, and DescendAt/AscendAt walk by position from there —
+// nothing at all from one step outside.
+func TestBtreePositionConformance(t *testing.T) {
+	tbl := newConfTable()
+	for i := range uint32(1000) {
+		tbl.Insert(confItem{price: float64(i) * 10, id: 1})
+	}
+	for _, c := range []struct {
+		probe confItem
+		rank  int
+	}{
+		{confItem{price: -5}, 0},
+		{confItem{price: 0, id: 0}, 0},
+		{confItem{price: 0, id: 2}, 1},
+		{confItem{price: 4995}, 500},
+		{confItem{price: 9990, id: math.MaxUint32}, 1000},
+	} {
+		at, found := tbl.IndexOf(c.probe)
+		if found || at != c.rank {
+			t.Fatalf("IndexOf(%+v) = %d, %v; want %d, false", c.probe, at, found, c.rank)
+		}
+		next, ok := tbl.LookupAt(at)
+		if ok != (c.rank < 1000) || (ok && next.price != float64(c.rank)*10) {
+			t.Fatalf("LookupAt(%d) = %+v, %v", at, next, ok)
+		}
+		n, want := 0, float64(c.rank-1)*10
+		for it := range tbl.DescendAt(at - 1) {
+			if it.price != want {
+				t.Fatalf("DescendAt(%d) item %d = %v, want %v", at-1, n, it.price, want)
+			}
+			n, want = n+1, want-10
+		}
+		if n != c.rank {
+			t.Fatalf("DescendAt(%d) yielded %d items, want %d", at-1, n, c.rank)
+		}
+		n, want = 0, float64(c.rank)*10
+		for it := range tbl.AscendAt(at) {
+			if at >= 1000 {
+				t.Fatalf("AscendAt(%d) yielded %+v past the end", at, it)
+			}
+			if it.price != want {
+				t.Fatalf("AscendAt(%d) item %d = %v, want %v", at, n, it.price, want)
+			}
+			n, want = n+1, want+10
+		}
+		if n != 1000-c.rank {
+			t.Fatalf("AscendAt(%d) yielded %d items, want %d", at, n, 1000-c.rank)
+		}
+	}
+	if _, ok := tbl.LookupAt(-1); ok {
+		t.Fatal("LookupAt(-1) found an item")
 	}
 }

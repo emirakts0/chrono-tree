@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/tidwall/btype"
+	"github.com/tidwall/btree/v2"
 )
 
 // stateFor interns sym and guarantees an initial published snapshot. The
@@ -188,7 +188,7 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 		if p.owned&(1<<ti) == 0 {
 			// First write to this tree in the batch: until now next shared
 			// the published header, which only readers may use.
-			*tree = *p.st.snap.Load().trees[ti].Copy()
+			*tree = *p.st.snap.Load().trees[ti].Clone()
 			p.owned |= 1 << ti
 		}
 		switch m.op {
@@ -255,7 +255,7 @@ func (e *Engine) applyBatch(batch []mutation) (stop bool) {
 				if r := &runs[i]; r.n == 1 {
 					tree.Delete(r.first)
 				} else if at, ok := tree.IndexOf(r.first); ok {
-					tree.DeleteRangeAtOptions(at, r.n, btype.DeleteRangeOptions{NoReturn: true})
+					tree.DrainAtOptions(at, r.n, btree.DrainOptions{NoReturn: true})
 				}
 			}
 			if len(runs) > 0 {

@@ -4,11 +4,11 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/tidwall/btype"
+	"github.com/tidwall/btree/v2"
 )
 
 // compareExp orders the reaper's expiry table by (expires, ref). The ref
-// pointer tie-break keeps keys unique per handout: btype Insert is a no-op
+// pointer tie-break keeps keys unique per handout: btree Insert is a no-op
 // on equal keys, so a stale entry whose dereg is still queued can never
 // collide with a recycled slot's fresh occupant at the same deadline.
 // Pointers are compared numerically; the pointee is never touched.
@@ -34,7 +34,7 @@ func compareExp(a, b expEntry) int {
 // deadline, and recycles slots past their grace period.
 func (e *Engine) runReaper() {
 	defer e.reapWG.Done()
-	e.expiry = *btype.NewTableOptions(btype.TableOptions[expEntry]{Compare: compareExp})
+	e.expiry = *btree.NewTableOptions(btree.TableOptions[expEntry]{Compare: compareExp})
 	ticker := time.NewTicker(e.cfg.ReaperInterval)
 	defer ticker.Stop()
 	for {
